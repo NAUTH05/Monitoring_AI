@@ -170,7 +170,7 @@ export function buildAlertMessage(
   const cameraName = event.camera?.name ?? 'Unknown camera';
   const location = event.camera?.location ?? null;
   const eventUrl = buildEventUrl(event.id, options.dashboardUrl);
-  const photoUrl = resolveEvidencePhotoUrl(event.imageUrl, options.mediaBaseUrl ?? null);
+  const photoUrl = resolveEvidencePhotoUrl(event.imageUrl, options.mediaBaseUrl);
   const time = formatEventTime(event.timestamp, options.timeZone ?? TELEGRAM_TIME_ZONE);
 
   const lines: string[] = [

@@ -1,3 +1,4 @@
+import { resolveTelegramEvidence } from './telegram.evidence';
 /**
  * Telegram integration — module entry point.
  *
@@ -16,6 +17,7 @@ export const telegramService: TelegramService = createTelegramService({
 });
 
 export const telegramDispatcher: TelegramDispatcher = createTelegramDispatcher({
+  resolvePhoto: resolveTelegramEvidence,
   store: telegramStore,
   client: telegramClient,
 });

@@ -15,6 +15,10 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EvidenceError, MAX_PHOTO_BYTES, resolveTelegramEvidence, validatePhoto } from '../src/services/telegram/telegram.evidence';
 
 import { createTelegramRouter } from '../src/routes/telegram';
 import { TelegramApiError, TelegramClient, redact } from '../src/services/telegram/telegram.client';
@@ -40,7 +44,151 @@ import {
 const silentLogger = { warn: () => undefined, error: () => undefined, info: () => undefined };
 const DASHBOARD = 'http://localhost:3000';
 
-function setup(options: { maxAttempts?: number; now?: () => Date } = {}) {
+describe('binary evidence delivery', () => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 2, 255, 217]);
+  const upload = () => validatePhoto(jpeg, 'snapshot.jpg');
+
+  it('sends native multipart bytes and HTML caption without a forced content type', async () => {
+    const client = new TelegramClient({ fetchImpl: (async (_url, init) => {
+      assert.equal(init?.headers, undefined);
+      const form = init?.body as FormData;
+      assert.ok(form instanceof FormData);
+      assert.equal(form.get('parse_mode'), 'HTML');
+      assert.equal(form.get('caption'), '<b>Intrusion</b>');
+      assert.equal(form.get('chat_id'), '111');
+      const file = form.get('photo') as Blob;
+      assert.equal(file.type, 'image/jpeg');
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), jpeg);
+      return jsonResponse({ ok: true, result: { message_id: 123 } });
+    }) as typeof fetch });
+    assert.equal((await client.sendPhoto(VALID_TOKEN, '111', upload(), '<b>Intrusion</b>')).messageId, '123');
+  });
+
+  it('rejects unsupported/oversized bytes and malformed Telegram success', async () => {
+    assert.throws(() => validatePhoto(Buffer.from('html'), 'image.jpg'), /UNSUPPORTED_FORMAT/);
+    assert.throws(() => validatePhoto(Buffer.alloc(MAX_PHOTO_BYTES + 1), 'image.jpg'), /TOO_LARGE/);
+    const client = new TelegramClient({ fetchImpl: (async () => jsonResponse({ ok: true, result: {} })) as typeof fetch });
+    await assert.rejects(client.sendPhoto(VALID_TOKEN, '1', upload(), ''), /no message id/);
+  });
+
+  it('resolves localhost media, falls back to IMAGE evidence, rejects traversal, ownership and symlink escapes', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'telegram-evidence-'));
+    const old = process.env.AICAM_EVENTS_DIR;
+    process.env.AICAM_EVENTS_DIR = root;
+    const event = makeEvent({ imageUrl: 'http://localhost:4000/api/aicam-media/cam_0001/test.jpg' });
+    try {
+      await fs.mkdir(path.join(root, 'cam_0001'));
+      await fs.writeFile(path.join(root, 'cam_0001/test.jpg'), jpeg);
+      assert.deepEqual((await resolveTelegramEvidence(event)).data, jpeg);
+      assert.deepEqual((await resolveTelegramEvidence({ ...event, imageUrl: null, evidence: [{ type: 'IMAGE', url: event.imageUrl! }] })).data, jpeg);
+      await assert.rejects(resolveTelegramEvidence({ ...event, imageUrl: '/api/aicam-media/cam_0001/%2e%2e/secret.jpg' }), /UNSAFE_KEY/);
+      await assert.rejects(resolveTelegramEvidence({ ...event, imageUrl: '/api/aicam-media/other/test.jpg' }), /OWNER_MISMATCH/);
+      await assert.rejects(resolveTelegramEvidence({ ...event, imageUrl: 'http://169.254.169.254/latest' }), /UNTRUSTED_REFERENCE/);
+      await assert.rejects(resolveTelegramEvidence({ ...event, imageUrl: '/api/aicam-media/cam_0001/missing.jpg' }), /NOT_FOUND/);
+      await fs.symlink(os.tmpdir(), path.join(root, 'cam_0001/escape'), 'junction');
+      await assert.rejects(resolveTelegramEvidence({ ...event, imageUrl: '/api/aicam-media/cam_0001/escape' }), /PATH_ESCAPE/);
+    } finally {
+      if (old === undefined) delete process.env.AICAM_EVENTS_DIR; else process.env.AICAM_EVENTS_DIR = old;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reloads late evidence across worker recreation without duplicate text', async () => {
+    let clock = new Date('2026-11-21T00:00:00Z');
+    const resolvePhoto = async (event: ReturnType<typeof makeEvent>) => {
+      if (!event.evidence?.length) throw new EvidenceError('NOT_READY', true);
+      return upload();
+    };
+    const env = setup({ now: () => clock, resolvePhoto });
+    const bot = await env.service.createBot({ name: 'Late', token: VALID_TOKEN });
+    await env.service.addRecipient(bot.id, { chatId: '111', name: 'On call' });
+    const event = makeEvent();
+    await env.dispatcher.enqueueAlert(event);
+    await env.dispatcher.processDue();
+    assert.equal(env.store.snapshot().logs[0].mediaOutcome, 'PHOTO_PENDING');
+    assert.equal(env.client.calls.filter(c => c.method === 'sendMessage').length, 0);
+    env.store.seedEvent({ ...event, evidence: [{ type: 'IMAGE', url: '/api/aicam-media/cam_0001/test.jpg' }] });
+    clock = new Date(clock.getTime() + 60_000);
+    const restarted = createTelegramDispatcher({ store: env.store, client: env.client, now: () => clock, resolvePhoto });
+    await restarted.processDue();
+    await restarted.processDue();
+    assert.equal(env.store.snapshot().logs[0].mediaOutcome, 'PHOTO_SENT');
+    assert.equal(env.client.calls.filter(c => c.method === 'sendPhoto').length, 1);
+  });
+
+  it('bounds missing-evidence retries then records one text warning and PHOTO_FAILED', async () => {
+    let clock = new Date('2026-11-21T00:00:00Z');
+    const env = setup({ now: () => clock, resolvePhoto: async () => { throw new EvidenceError('NOT_FOUND', true); } });
+    const bot = await env.service.createBot({ name: 'Missing', token: VALID_TOKEN });
+    await env.service.addRecipient(bot.id, { chatId: '111', name: 'On call' });
+    await env.dispatcher.enqueueAlert(makeEvent());
+    for (let i = 0; i < 4; i++) {
+      await env.dispatcher.processDue();
+      clock = new Date(clock.getTime() + 60_000);
+    }
+    const log = env.store.snapshot().logs[0];
+    assert.equal(log.status, 'SENT');
+    assert.equal(log.mediaOutcome, 'PHOTO_FAILED');
+    assert.match(log.errorMessage!, /NOT_FOUND/);
+    assert.equal(env.client.calls.filter(c => c.method === 'sendMessage').length, 1);
+  });
+
+  it('honors photo rate limits through the durable scheduler', async () => {
+    const env = setup({ resolvePhoto: async () => upload() });
+    const bot = await env.service.createBot({ name: 'Limited', token: VALID_TOKEN });
+    await env.service.addRecipient(bot.id, { chatId: '111', name: 'On call' });
+    env.client.failPhotosWith(new TelegramApiError('Slow down', { kind: 'RATE_LIMIT', retryable: true, retryAfterMs: 90_000 }));
+    await env.dispatcher.enqueueAlert(makeEvent());
+    const start = Date.now();
+    await env.dispatcher.processDue();
+    assert.ok(env.store.snapshot().logs[0].nextAttemptAt!.getTime() >= start + 90_000);
+    assert.equal(env.client.calls.filter(c => c.method === 'sendMessage').length, 0);
+  });
+
+  it('keeps the photo when a camera name would exceed the caption limit', async () => {
+    const env = setup({ resolvePhoto: async () => upload() });
+    const bot = await env.service.createBot({ name: 'Long', token: VALID_TOKEN });
+    await env.service.addRecipient(bot.id, { chatId: '111', name: 'On call' });
+    await env.dispatcher.enqueueAlert(makeEvent({ camera: { id: 'cam_0001', name: 'A'.repeat(2000) } }));
+    await env.dispatcher.processDue();
+    const photo = env.client.calls.find(c => c.method === 'sendPhoto');
+    assert.ok(photo && photo.text!.length <= 1024);
+    assert.match(photo.text!, /Event ID/);
+  });
+
+  it('loads a private MinIO object using the configured host, signs it, and refuses redirects', async () => {
+    const keys = ['AICAM_EVENTS_DIR', 'MINIO_PUBLIC_URL', 'MINIO_ACCESS_KEY', 'MINIO_SECRET_KEY'];
+    const previous = keys.map(k => process.env[k]);
+    process.env.AICAM_EVENTS_DIR = path.join(os.tmpdir(), 'nonexistent-monitoring-test-root');
+    process.env.MINIO_PUBLIC_URL = 'http://trusted-storage:9000/events';
+    process.env.MINIO_ACCESS_KEY = 'test-access';
+    process.env.MINIO_SECRET_KEY = 'test-secret';
+    try {
+      const result = await resolveTelegramEvidence(makeEvent({ imageUrl: '/api/aicam-media/cam_0001/photo.jpg' }), (async (url, init) => {
+        assert.equal(String(url), 'http://trusted-storage:9000/events/cam_0001/photo.jpg');
+        assert.equal(init?.redirect, 'error');
+        assert.match((init?.headers as Record<string, string>).Authorization, /^AWS4-HMAC-SHA256 /);
+        return new Response(jpeg);
+      }) as typeof fetch);
+      assert.deepEqual(result.data, jpeg);
+    } finally {
+      keys.forEach((k, i) => { if (previous[i] === undefined) delete process.env[k]; else process.env[k] = previous[i]; });
+    }
+  });
+
+  it('classifies upload timeouts and consumes rejected responses without leaking the bot token', async () => {
+    const timeout = new TelegramClient({ maxAttempts: 1, fetchImpl: (async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); }) as typeof fetch });
+    await assert.rejects(timeout.sendPhoto(VALID_TOKEN, '111', upload(), ''), (err: unknown) => err instanceof TelegramApiError && err.kind === 'TIMEOUT');
+    let consumed = 0;
+    const rejected = new TelegramClient({ maxAttempts: 1, fetchImpl: (async () => ({ ok: false, status: 401,
+      text: async () => { consumed++; return JSON.stringify({ ok: false, description: VALID_TOKEN, error_code: 401 }); },
+    })) as typeof fetch });
+    await assert.rejects(rejected.sendPhoto(VALID_TOKEN, '111', upload(), ''), (err: unknown) => err instanceof TelegramApiError && err.invalidToken && !err.message.includes(VALID_TOKEN));
+    assert.equal(consumed, 1);
+  });
+});
+
+function setup(options: { maxAttempts?: number; now?: () => Date; resolvePhoto?: import('../src/services/telegram/telegram.dispatcher').TelegramDispatcherDeps['resolvePhoto'] } = {}) {
   const store = createMemoryTelegramStore();
   const client = createFakeTelegramClient();
   const service = createTelegramService({
@@ -51,6 +199,7 @@ function setup(options: { maxAttempts?: number; now?: () => Date } = {}) {
   const dispatcher = createTelegramDispatcher({
     store,
     client,
+    resolvePhoto: options.resolvePhoto,
     dashboardUrl: () => DASHBOARD,
     retryBaseMs: 1,
     maxAttempts: options.maxAttempts ?? 3,

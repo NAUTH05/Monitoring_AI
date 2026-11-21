@@ -39,7 +39,7 @@ function deriveStreamName(url: string): string | null {
   return null;
 }
 
-export function CameraFeed({
+function ActiveCameraFeed({
   camera,
   activeEvent,
   onClearEvent,
@@ -92,6 +92,11 @@ export function CameraFeed({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isPopupOpen]);
+
+  useEffect(() => () => {
+    recorderRef.current?.stop();
+    if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+  }, []);
 
   // Auto-stop recording if modal is closed
   useEffect(() => {
@@ -376,5 +381,15 @@ export function CameraFeed({
           document.body
         )}
     </>
+  );
+}
+
+// Unmount both players to release connections when monitoring is disabled.
+export function CameraFeed(props: CameraFeedProps) {
+  const { t } = useTranslation();
+  return props.camera.isActive ? <ActiveCameraFeed {...props} /> : (
+    <div className="h-full flex items-center justify-center bg-neutral-950 text-neutral-500" role="status">
+      {t("cameras.statusInactive")}
+    </div>
   );
 }

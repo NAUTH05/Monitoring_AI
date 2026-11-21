@@ -359,7 +359,7 @@ export function createMemoryTelegramStore(): MemoryStore {
 }
 
 export interface FakeClient extends TelegramClientLike {
-  calls: { method: string; chatId?: string; text?: string; photoUrl?: string }[];
+  calls: { method: string; chatId?: string; text?: string; photoUrl?: string | import('../../src/services/telegram/telegram.types').TelegramPhotoUpload }[];
   /** Queue a failure for the next N sendMessage calls. */
   failSendsWith(err: Error, times?: number): void;
   /** Queue a failure for the next N sendPhoto calls. */

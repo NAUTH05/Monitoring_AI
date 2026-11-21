@@ -186,3 +186,42 @@ def test_legacy_mode_uses_env_config(monkeypatch):
     configs = mgr._fetch_configs()
     assert configs is not None and len(configs) == 1
     assert configs[0].camera_id == "cam"
+
+
+def test_disable_enable_cycles_preserve_other_worker_and_roi(monkeypatch):
+    mgr = _mgr(monkeypatch)
+    configs = [_cfg(cid="a", roi=ROI_A), _cfg(cid="b")]
+    mgr._reconcile(configs)
+    other = mgr.workers["b"]
+    for _ in range(3):
+        mgr._reconcile([_cfg(cid="b")])
+        mgr._reconcile(configs)
+        mgr._reconcile(configs)
+        assert mgr.workers["a"].runtime.roi_polygon() == ROI_A
+        assert mgr.workers["b"] is other
+        assert not other.stopped
+    assert len(FakeWorker.instances) == 5
+
+
+def test_does_not_restart_until_old_capture_is_stopped(monkeypatch):
+    mgr = _mgr(monkeypatch)
+    mgr._reconcile([_cfg()])
+    worker = mgr.workers["c1"]
+    monkeypatch.setattr(worker, "stop", lambda: False)
+    mgr._reconcile([])
+    assert mgr.workers["c1"] is worker
+    mgr._reconcile([_cfg(url="rtsp://changed")])
+    assert len(FakeWorker.instances) == 1
+
+
+def test_runtime_poll_respects_configured_interval(monkeypatch):
+    mgr = _mgr(monkeypatch)
+    calls = []
+    monkeypatch.setattr(sm.monitoring_api, "fetch_runtime_config", lambda *args: calls.append(1) or {"data": []})
+    monkeypatch.setattr(sm.time, "monotonic", lambda: 100)
+    assert mgr._fetch_configs() == []
+    assert mgr._fetch_configs() is None
+    assert len(calls) == 1
+    monkeypatch.setattr(sm.time, "monotonic", lambda: 111)
+    assert mgr._fetch_configs() == []
+    assert len(calls) == 2

@@ -99,3 +99,5 @@ backend/evidence/
 # The root `*.sql` rule ignores DB dumps; allow the AI-Cam schema/scripts.
 !ai-cam/sql/
 !ai-cam/sql/*.sql
+# Reviewed additive schema patches (exclude database dumps).
+!backend/prisma/patches/*.sql

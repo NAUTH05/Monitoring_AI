@@ -45,6 +45,7 @@ class StreamManager:
         self._start_time = time.time()
         self._last_log = time.time()
         self._last_config_error: Optional[str] = None
+        self._last_config_fetch = None
         self._processed_before = 0
         self._events_before = 0
 
@@ -116,6 +117,10 @@ class StreamManager:
         if not self.settings.runtime_config_enabled:
             return [from_legacy_env(self.settings)]
 
+        now = time.monotonic()
+        if self._last_config_fetch is not None and now - self._last_config_fetch < max(0.1, self.settings.runtime_config_poll_seconds):
+            return None
+        self._last_config_fetch = now
         payload = monitoring_api.fetch_runtime_config(self.settings, self.logger)
         if payload is None:
             # Keep the current workers on a transient backend error.
@@ -131,16 +136,18 @@ class StreamManager:
         for camera_id in list(self.workers):
             if camera_id not in desired:
                 self.logger.info("Camera %s removed/disabled -> stopping worker", camera_id)
-                self.workers.pop(camera_id).stop()
+                if self.workers[camera_id].stop() is not False:
+                    self.workers.pop(camera_id)
 
         for camera_id, cfg in desired.items():
             worker = self.workers.get(camera_id)
             if worker is None:
                 self._start_worker(cfg)
-            elif worker.identity != cfg.identity():
+            elif getattr(worker, "_stopped", False) or worker.identity != cfg.identity():
                 self.logger.info("Camera %s source/task changed -> restarting worker", camera_id)
-                self.workers.pop(camera_id).stop()
-                self._start_worker(cfg)
+                if worker.stop() is not False:
+                    self.workers.pop(camera_id)
+                    self._start_worker(cfg)
             else:
                 # Same source/task: apply the ROI live (no restart).
                 worker.update_runtime(cfg)
@@ -206,6 +213,7 @@ class StreamManager:
 
     # ── shutdown ──────────────────────────────────────────────────────────
     def stop(self) -> None:
+        self._stop.set()
         for worker in list(self.workers.values()):
             try:
                 worker.stop()

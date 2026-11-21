@@ -86,6 +86,7 @@ export default function CamerasPage() {
    * keeps its modules/ROI/history and can be switched back on at any time.
    */
   const toggleActivation = async (camera: Camera) => {
+    if (pendingActivation) return;
     const next = !camera.isActive;
     if (!next && !confirm(t("cameras.activationConfirm"))) return;
 
@@ -165,11 +166,12 @@ export default function CamerasPage() {
       setCameras((prev) =>
         prev.map((cam) => (cam.id === payload.id ? { ...cam, isActive: payload.isActive } : cam)),
       );
+      void fetchCameras();
     },
-    [],
+    [fetchCameras],
   );
 
-  useSocket(undefined, undefined, undefined, handleRemoteActivation);
+  useSocket(undefined, undefined, undefined, handleRemoteActivation, fetchCameras);
 
   const totalPages = Math.ceil(total / limit);
 
@@ -351,7 +353,7 @@ export default function CamerasPage() {
                         <button
                           type="button"
                           onClick={() => toggleActivation(cam)}
-                          disabled={!canEdit || pendingActivation === cam.id}
+                          disabled={!canEdit || pendingActivation !== null}
                           title={cam.isActive ? t("cameras.deactivate") : t("cameras.activate")}
                           className={cn(
                             "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition disabled:opacity-40 disabled:cursor-not-allowed",

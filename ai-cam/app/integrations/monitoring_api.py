@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from ..config import Settings
@@ -68,7 +68,7 @@ def push_event(
         "cameraId": target_camera,
         "eventType": event_type,
         "confidence": max(0.0, min(1.0, float(confidence))),
-        "timestamp": (event_time or datetime.utcnow()).isoformat(),
+        "timestamp": (event_time.replace(tzinfo=timezone.utc) if event_time and event_time.tzinfo is None else event_time or datetime.now(timezone.utc)).isoformat(),
     }
     url = media_url(settings, image_path) if image_path else None
     if url:

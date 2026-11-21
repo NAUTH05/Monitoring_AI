@@ -1,3 +1,4 @@
+import { allowsDetection } from '../services/camera-monitoring';
 import { Prisma } from '@prisma/client';
 import { Request, Response, Router } from 'express';
 import { Server } from 'socket.io';
@@ -22,7 +23,8 @@ const createEventSchema = z.object({
   confidence: z.number().min(0).max(1),
   imageUrl: z.string().optional(),
   videoUrl: z.string().optional(),
-  timestamp: z.string().optional(),
+  timestamp: z.preprocess(value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value) ? `${value}Z` : value,
+    z.string().datetime({ offset: true }).optional()),
 });
 
 // Evidence attached to an event (annotated snapshot or recorded video).
@@ -159,47 +161,36 @@ router.post('/', apiKeyAuth, async (req: Request, res: Response) => {
   try {
     const body = createEventSchema.parse(req.body);
 
-    const camera = await prisma.camera.findUnique({ where: { id: body.cameraId } });
-    if (!camera) {
-      res.status(404).json({ success: false, message: 'Camera not found' });
-      return;
-    }
-
     // A confirmed INTRUSION has already been validated end-to-end by the AI
     // pipeline (person detection + ROI overlap + ByteTrack + debounce + dwell),
     // so it must ALWAYS raise an alert — confidence is metadata only. Other
     // event types keep their confidence-based rule.
     const isAlert = body.eventType === 'INTRUSION' || body.confidence >= 0.8;
 
-    const event = await prisma.event.create({
-      data: {
-        cameraId: body.cameraId,
-        eventType: body.eventType,
-        confidence: body.confidence,
-        imageUrl: body.imageUrl,
-        videoUrl: body.videoUrl,
-        timestamp: body.timestamp ? new Date(body.timestamp) : new Date(),
-        isAlert,
-      },
-      include: {
-        camera: { select: { id: true, name: true, location: true } },
-      },
-    });
-
-    // The first evidence image is the event's primary snapshot (sequence 1).
-    if (body.imageUrl) {
-      await prisma.evidence.create({
+    const event = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM cameras WHERE id = ${body.cameraId} FOR UPDATE`;
+      const camera = await tx.camera.findUnique({ where: { id: body.cameraId } });
+      if (!camera || camera.deletedAt) return null;
+      const timestamp = body.timestamp ? new Date(body.timestamp) : new Date();
+      if (!allowsDetection(camera, timestamp)) return false;
+      return tx.event.create({
         data: {
-          eventId: event.id,
-          type: 'IMAGE',
-          url: body.imageUrl,
-          sequence: 1,
-          capturedAt: event.timestamp,
+          cameraId: body.cameraId, eventType: body.eventType, confidence: body.confidence,
+          imageUrl: body.imageUrl, videoUrl: body.videoUrl, timestamp, isAlert,
+          ...(body.imageUrl ? { evidence: { create: { type: 'IMAGE', url: body.imageUrl, sequence: 1, capturedAt: timestamp } } } : {}),
         },
+        include: { camera: { select: { id: true, name: true, location: true } } },
       });
-      // New media on disk: the camera's storage figure is stale now.
-      invalidateCameraStorage(event.cameraId);
+    });
+    if (event === null) {
+      res.status(404).json({ success: false, message: 'Camera not found' });
+      return;
     }
+    if (event === false) {
+      res.status(409).json({ success: false, message: 'Detection occurred while camera monitoring was disabled or has an invalid future time' });
+      return;
+    }
+    if (body.imageUrl) invalidateCameraStorage(event.cameraId);
 
     const io = req.app.get('io') as Server;
     io.emit('new-event', event);

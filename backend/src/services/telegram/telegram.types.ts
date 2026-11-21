@@ -62,6 +62,7 @@ export interface TelegramRuleRecord {
 }
 
 export interface TelegramDeliveryRecord {
+  mediaOutcome?: 'PHOTO_SENT' | 'TEXT_ONLY_SENT' | 'PHOTO_PENDING' | 'PHOTO_FAILED' | null;
   id: string;
   botId: string;
   recipientId: string | null;
@@ -78,6 +79,7 @@ export interface TelegramDeliveryRecord {
 
 /** Camera slice used by the formatter — never contains credentials. */
 export interface TelegramCameraInfo {
+  streamName?: string | null;
   id: string;
   name: string;
   location?: string | null;
@@ -85,6 +87,7 @@ export interface TelegramCameraInfo {
 
 /** Event slice used by the formatter / dispatcher. */
 export interface TelegramEventInfo {
+  evidence?: { type: string; url: string; objectKey?: string | null }[];
   id: string;
   eventType: string;
   confidence: number;
@@ -238,6 +241,7 @@ export interface TelegramStore {
     id: string,
     data: Partial<{
       status: TelegramDeliveryStatus;
+      mediaOutcome: TelegramDeliveryRecord['mediaOutcome'];
       telegramMessageId: string | null;
       errorMessage: string | null;
       attemptCount: number;
@@ -284,8 +288,14 @@ export interface TelegramClientLike {
   sendPhoto(
     token: string,
     chatId: string,
-    photoUrl: string,
+    photoUrl: string | TelegramPhotoUpload,
     captionHtml: string,
   ): Promise<TelegramSendResult>;
   getUpdates(token: string, offset?: number): Promise<TelegramChatInfo[]>;
+}
+
+export interface TelegramPhotoUpload {
+  data: Uint8Array;
+  filename: string;
+  contentType: 'image/jpeg' | 'image/png';
 }

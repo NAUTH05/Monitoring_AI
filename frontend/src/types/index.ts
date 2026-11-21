@@ -359,6 +359,7 @@ export interface TelegramRule {
 }
 
 export interface TelegramDeliveryLog {
+  mediaOutcome?: 'PHOTO_SENT' | 'TEXT_ONLY_SENT' | 'PHOTO_PENDING' | 'PHOTO_FAILED' | null;
   id: string;
   botId: string;
   recipientId: string | null;

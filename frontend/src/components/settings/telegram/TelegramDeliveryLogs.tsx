@@ -281,6 +281,11 @@ export function TelegramDeliveryLogs({ bots }: { bots: TelegramBot[] }) {
                     <Badge tone={statusTone(row.status)}>
                       {t(`telegram.status${row.status.charAt(0)}${row.status.slice(1).toLowerCase()}`)}
                     </Badge>
+                    {row.mediaOutcome && (
+                      <span className="block text-[11px] text-gray-400 mt-1">
+                        {t(`telegram.media${row.mediaOutcome}`)}
+                      </span>
+                    )}
                     {row.errorMessage && (
                       <span className="block text-[11px] text-red-400/80 mt-1 max-w-[16rem] break-words">
                         {row.errorMessage}

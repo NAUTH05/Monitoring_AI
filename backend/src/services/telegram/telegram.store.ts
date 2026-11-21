@@ -32,7 +32,7 @@ const deliveryJobInclude = {
   bot: true,
   recipient: true,
   event: {
-    include: { camera: { select: { id: true, name: true, location: true } } },
+    include: { camera: { select: { id: true, name: true, location: true, streamName: true } }, evidence: { orderBy: { sequence: 'asc' as const } } },
   },
 } satisfies Prisma.TelegramDeliveryLogInclude;
 
@@ -43,6 +43,7 @@ function toDeliveryRecord(row: {
   eventId: string | null;
   status: string;
   telegramMessageId: string | null;
+  mediaOutcome: string | null;
   errorMessage: string | null;
   attemptCount: number;
   nextAttemptAt: Date | null;
@@ -57,6 +58,7 @@ function toDeliveryRecord(row: {
     eventId: row.eventId,
     status: row.status as TelegramDeliveryStatus,
     telegramMessageId: row.telegramMessageId,
+    mediaOutcome: row.mediaOutcome as TelegramDeliveryRecord['mediaOutcome'],
     errorMessage: row.errorMessage,
     attemptCount: row.attemptCount,
     nextAttemptAt: row.nextAttemptAt,
@@ -210,12 +212,13 @@ export function createPrismaTelegramStore(db: Db = prismaClient): TelegramStore 
       return result.count;
     },
 
-    createDeliveryLog(data) {
-      return db.telegramDeliveryLog.create({ data });
+    async createDeliveryLog(data) {
+      return toDeliveryRecord(await db.telegramDeliveryLog.create({ data }));
     },
 
-    findDeliveryLog(id) {
-      return db.telegramDeliveryLog.findUnique({ where: { id } });
+    async findDeliveryLog(id) {
+      const row = await db.telegramDeliveryLog.findUnique({ where: { id } });
+      return row ? toDeliveryRecord(row) : null;
     },
 
     async claimDeliveryLog(id, now) {
@@ -227,18 +230,23 @@ export function createPrismaTelegramStore(db: Db = prismaClient): TelegramStore 
       return result.count > 0;
     },
 
-    updateDeliveryLog(id, data) {
+    async updateDeliveryLog(id, data) {
       const patch: Prisma.TelegramDeliveryLogUpdateInput = {};
       if (data.status !== undefined) patch.status = data.status;
+      if (data.mediaOutcome !== undefined) patch.mediaOutcome = data.mediaOutcome;
       if (data.telegramMessageId !== undefined) patch.telegramMessageId = data.telegramMessageId;
       if (data.errorMessage !== undefined) patch.errorMessage = data.errorMessage;
       if (data.attemptCount !== undefined) patch.attemptCount = data.attemptCount;
       if (data.nextAttemptAt !== undefined) patch.nextAttemptAt = data.nextAttemptAt;
       if (data.sentAt !== undefined) patch.sentAt = data.sentAt;
-      return db.telegramDeliveryLog.update({ where: { id }, data: patch });
+      return toDeliveryRecord(await db.telegramDeliveryLog.update({ where: { id }, data: patch }));
     },
 
     async listDueDeliveries(now, limit): Promise<TelegramDeliveryJob[]> {
+      await db.telegramDeliveryLog.updateMany({
+        where: { status: 'PROCESSING', updatedAt: { lt: new Date(now.getTime() - 10 * 60_000) } },
+        data: { status: 'PENDING' },
+      });
       const rows = await db.telegramDeliveryLog.findMany({
         where: {
           status: 'PENDING',
@@ -263,6 +271,7 @@ export function createPrismaTelegramStore(db: Db = prismaClient): TelegramStore 
             imageUrl: row.event.imageUrl,
             videoUrl: row.event.videoUrl,
             camera: row.event.camera,
+            evidence: row.event.evidence,
           }
           : null,
       }));

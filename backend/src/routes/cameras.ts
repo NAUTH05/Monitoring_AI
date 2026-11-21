@@ -1,3 +1,4 @@
+import { changeMonitoringPauses } from '../services/camera-monitoring';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { Request, Response, Router } from 'express';
@@ -182,6 +183,11 @@ router.get('/:id/ai-config', apiKeyAuth, async (req: Request, res: Response) => 
     // A deleted camera must not be revived by a stale runtime poll.
     if (camera.deletedAt) {
       res.status(404).json({ success: false, message: 'Camera not found' });
+      return;
+    }
+
+    if (!camera.isActive) {
+      res.status(409).json({ success: false, message: 'Camera monitoring is disabled' });
       return;
     }
 
@@ -467,31 +473,31 @@ router.patch(
     try {
       const { isActive } = z.object({ isActive: z.boolean() }).parse(req.body);
 
-      const camera = await prisma.camera.findUnique({ where: { id: req.params.id } });
-      if (!camera || camera.deletedAt) {
+      // Serialize activation and ingestion on the same camera row.
+      const result = await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM cameras WHERE id = ${req.params.id} FOR UPDATE`;
+        const camera = await tx.camera.findUnique({ where: { id: req.params.id } });
+        if (!camera || camera.deletedAt) return null;
+        if (camera.isActive === isActive) return { camera, changed: false };
+        const updated = await tx.camera.update({
+          where: { id: camera.id },
+          data: { isActive, monitoringPauses: changeMonitoringPauses(camera.monitoringPauses, isActive) as unknown as Prisma.InputJsonValue },
+        });
+        return { camera: updated, changed: true };
+      });
+      if (!result) {
         res.status(404).json({ success: false, message: 'Camera not found' });
         return;
       }
-
-      // Idempotent: repeating the same value is a no-op, not an error.
-      if (camera.isActive === isActive) {
-        res.json({ success: true, data: camera, meta: { changed: false } });
-        return;
-      }
-
-      const updated = await prisma.camera.update({
-        where: { id: camera.id },
-        data: { isActive },
-      });
-
+      const updated = result.camera;
       const io = req.app.get('io') as Server | undefined;
-      io?.emit('camera-activation', {
+      if (result.changed) io?.emit('camera-activation', {
         id: updated.id,
         isActive: updated.isActive,
         updatedAt: updated.updatedAt,
       });
 
-      res.json({ success: true, data: updated, meta: { changed: true } });
+      res.json({ success: true, data: updated, meta: { changed: result.changed } });
     } catch (err) {
       if (err instanceof z.ZodError) {
         res.status(400).json({ success: false, message: err.errors[0].message });

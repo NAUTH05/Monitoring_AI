@@ -8,6 +8,19 @@ import { invalidateCameraStorage } from '../services/storage/camera-storage';
 
 const router = Router();
 
+// A disabled camera cannot start a new server-side capture job.
+router.use('/:streamName', authenticate, async (req: Request, res: Response, next) => {
+  try {
+    const cameras = await prisma.camera.findMany({ where: { streamName: req.params.streamName, deletedAt: null }, select: { isActive: true } });
+    if (cameras.length && !cameras.some(c => c.isActive)) {
+      res.status(409).json({ success: false, message: 'Camera monitoring is disabled' });
+      return;
+    }
+    next();
+  } catch { res.status(500).json({ success: false, message: 'Unable to check camera activation' }); }
+});
+
+
 const GO2RTC_API_URL = (process.env.GO2RTC_API_URL || 'http://localhost:1984').replace(/\/$/, '');
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg';
 const evidenceDir = path.join(__dirname, '../../evidence');

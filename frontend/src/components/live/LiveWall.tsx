@@ -456,7 +456,14 @@ export function LiveWall() {
     [],
   );
 
-  useSocket(undefined, handleNewEvent, handleCameraStatus);
+  const handleCameraActivation = useCallback((payload: { id: string; isActive: boolean }) => {
+    setCameras(prev => {
+      const next = prev.map(c => c.id === payload.id ? { ...c, isActive: payload.isActive } : c);
+      liveCache.setCameras(next);
+      return next;
+    });
+  }, []);
+  useSocket(undefined, handleNewEvent, handleCameraStatus, handleCameraActivation, fetchCameras);
 
   const clearCameraEvent = (cameraId: string) => {
     setActiveEvents((prev) => {
@@ -479,7 +486,7 @@ export function LiveWall() {
       const results: string[] = [];
       for (const id of ids) {
         const cam = cameras.find((c) => c.id === id);
-        if (!cam) continue;
+        if (!cam || !cam.isActive) continue;
         const name = streamNameOf(cam.rtspUrl) ?? streamNameOf(cam.subRtspUrl);
         try {
           if (saveMode === "local") {

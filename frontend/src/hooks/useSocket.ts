@@ -14,6 +14,7 @@ export function useSocket(
   onNewEvent?: EventCallback,
   onCameraStatus?: CameraStatusCallback,
   onCameraActivation?: CameraActivationCallback,
+  onReconnect?: () => void,
 ) {
   useEffect(() => {
     const token = localStorage.getItem('token');
@@ -22,16 +23,18 @@ export function useSocket(
     connectSocket();
     const socket = getSocket();
 
+    if (onReconnect) socket.on('connect', onReconnect);
     if (onNewAlert) socket.on('new-alert', onNewAlert);
     if (onNewEvent) socket.on('new-event', onNewEvent);
     if (onCameraStatus) socket.on('camera-status', onCameraStatus);
     if (onCameraActivation) socket.on('camera-activation', onCameraActivation);
 
     return () => {
+      if (onReconnect) socket.off('connect', onReconnect);
       if (onNewAlert) socket.off('new-alert', onNewAlert);
       if (onNewEvent) socket.off('new-event', onNewEvent);
       if (onCameraStatus) socket.off('camera-status', onCameraStatus);
       if (onCameraActivation) socket.off('camera-activation', onCameraActivation);
     };
-  }, [onNewAlert, onNewEvent, onCameraStatus, onCameraActivation]);
+  }, [onNewAlert, onNewEvent, onCameraStatus, onCameraActivation, onReconnect]);
 }

@@ -94,14 +94,15 @@ class CameraWorker:
             self.camera_id, self.name, self.task_name, self.source.describe(),
         )
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        self._stopped = True
+        self.capture.stop()
         if self._session is not None:
             try:
                 self._session.finish()
             except Exception as exc:
                 self.logger.warning("Failed to finalize evidence session: %s", exc)
             self._session = None
-        self.capture.stop()
         if self.capture.is_alive():
             self.capture.join(timeout=5)
         if self.roi_provider is not None:
@@ -110,12 +111,15 @@ class CameraWorker:
             except Exception:
                 pass
         self.logger.info("Camera worker stopped | id=%s", self.camera_id)
+        return not self.capture.is_alive()
 
     # ── per-frame ─────────────────────────────────────────────────────────
     def due(self, now: float, interval: float) -> bool:
-        return (now - self._last_process_at) >= interval
+        return not getattr(self, "_stopped", False) and (now - self._last_process_at) >= interval
 
     def tick(self, now: float) -> None:
+        if getattr(self, "_stopped", False):
+            return
         self._last_process_at = now
         frame, _ts, seq = self.buffer.get()
         if frame is None or seq == self._last_processed_seq:

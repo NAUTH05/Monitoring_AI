@@ -20,7 +20,9 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
+import prisma from '../src/lib/prisma';
+import { allowsDetection, changeMonitoringPauses } from '../src/services/camera-monitoring';
 
 import {
   APP_TIME_ZONE,
@@ -41,6 +43,8 @@ import {
   zonedTimeToUtc,
 } from '../src/lib/datetime';
 import cameraRoutes from '../src/routes/cameras';
+import eventRoutes from '../src/routes/events';
+import aiRoutes from '../src/routes/ai';
 import { buildEventWhere, parsePositiveInt } from '../src/services/reporting/event-filter';
 import { totalsFromBuckets } from '../src/services/reporting/event-analytics';
 import {
@@ -362,6 +366,24 @@ describe('A. camera storage accounting', () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('B. activation vs connectivity vs deletion', () => {
+  it('keeps pre-disable detections and rejects results generated in any disabled interval', () => {
+    const start = new Date('2026-11-21T01:00:00Z');
+    const end = new Date('2026-11-21T01:01:00Z');
+    const pauses = changeMonitoringPauses([], false, start);
+    const disabled = { isActive: false, monitoringPauses: pauses };
+    assert.equal(allowsDetection(disabled, new Date(start.getTime() - 1)), true);
+    assert.equal(allowsDetection(disabled, start), false);
+    assert.equal(allowsDetection(disabled, end), false);
+    const enabled = { isActive: true, monitoringPauses: changeMonitoringPauses(pauses, true, end) };
+    assert.equal(allowsDetection(enabled, start), false, 'delayed disabled result stays rejected after re-enable');
+    assert.equal(allowsDetection(enabled, end), true);
+    const again = { isActive: false, monitoringPauses: changeMonitoringPauses(enabled.monitoringPauses, false, new Date(end.getTime() + 1000)) };
+    assert.equal(allowsDetection(again, start), false, 'rapid cycles preserve prior windows');
+    assert.equal(allowsDetection(again, end), true);
+    assert.equal(allowsDetection({ ...enabled, deletedAt: new Date() }, end), false);
+    assert.equal(allowsDetection(enabled, new Date('invalid')), false);
+    assert.equal(allowsDetection(enabled, new Date(Date.now() + 60_000)), false);
+  });
   it('todayKey follows the app timezone, not UTC', () => {
     // At 00:30 local (17:30Z the previous day) the local date is already today.
     const local = new Date('2026-11-16T17:30:00.000Z');
@@ -376,6 +398,9 @@ describe('B. activation endpoint authorization', () => {
   const app = express();
   app.use(express.json());
   app.use('/api/cameras', cameraRoutes);
+  app.use('/api/events', eventRoutes);
+  app.use('/api/ai', aiRoutes);
+  app.set('io', { emit: () => undefined });
 
   let server: ReturnType<typeof app.listen>;
   let base = '';
@@ -431,6 +456,87 @@ describe('B. activation endpoint authorization', () => {
     for (const role of ['Admin', 'Manager']) {
       const res = await patch(role, { isActive: false });
       assert.ok([404, 500].includes(res.status), `unexpected ${res.status} for ${role}`);
+    }
+  });
+
+  it('serializes idempotent toggles and preserves source, modules, ROI and history', async () => {
+    const camera = { id: 'cam-1', isActive: true, deletedAt: null, monitoringPauses: [], rtspUrl: 'rtsp://source', cameraModules: [{ config: { roi: [1, 2, 3] } }], events: ['historical'] };
+    let writes = 0;
+    const transaction = mock.method(prisma, '$transaction', async (fn: Function) => fn({
+      $queryRaw: async () => [{ id: camera.id }],
+      camera: {
+        findUnique: async () => ({ ...camera }),
+        update: async ({ data }: { data: object }) => { writes++; Object.assign(camera, data); return { ...camera }; },
+      },
+    }));
+    try {
+      for (const active of [false, false, true, true]) {
+        const res = await patch('Manager', { isActive: active });
+        assert.equal(res.status, 200);
+        const body = await res.json() as any;
+        assert.equal(body.data.isActive, active);
+        assert.equal(body.data.rtspUrl, 'rtsp://source');
+        assert.deepEqual(body.data.events, ['historical']);
+        assert.deepEqual(body.data.cameraModules, camera.cameraModules);
+        assert.equal(body.data.deletedAt, null);
+      }
+      assert.equal(writes, 2);
+      assert.equal(camera.monitoringPauses.length, 1);
+    } finally { transaction.mock.restore(); }
+  });
+
+  it('rejects unknown and deleted cameras without updates', async () => {
+    for (const camera of [null, { id: 'cam-1', deletedAt: new Date() }]) {
+      const transaction = mock.method(prisma, '$transaction', async (fn: Function) => fn({
+        $queryRaw: async () => [],
+        camera: { findUnique: async () => camera, update: async () => assert.fail('must not update') },
+      }));
+      try { assert.equal((await patch('Admin', { isActive: true })).status, 404); }
+      finally { transaction.mock.restore(); }
+    }
+  });
+
+  it('rejects new disabled detections but persists delayed pre-disable events with the recorded time', async () => {
+    const key = process.env.CAMERA_API_KEY;
+    process.env.CAMERA_API_KEY = 'isolated-test-key';
+    const camera = { id: 'cam-1', isActive: false, deletedAt: null, monitoringPauses: [{ from: '2026-11-21T01:00:00Z', to: null }] };
+    let writes = 0;
+    const transaction = mock.method(prisma, '$transaction', async (fn: Function) => fn({
+      $queryRaw: async () => [], camera: { findUnique: async () => camera },
+      event: { create: async ({ data }: any) => { writes++; return { ...data, id: 'historical-event', camera: { id: camera.id } }; } },
+    }));
+    try {
+      for (const [timestamp, expected] of [['2026-11-21T01:00:01Z', 409], ['2026-11-21T00:59:59Z', 201]] as const) {
+        const response = await fetch(`${base}/api/events`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': 'isolated-test-key' },
+          body: JSON.stringify({ cameraId: camera.id, eventType: 'VEHICLE', confidence: 0.1, timestamp }) });
+        assert.equal(response.status, expected);
+        const body = await response.json() as any;
+        if (expected === 201) assert.equal(body.data.timestamp, '2026-11-21T00:59:59.000Z');
+      }
+      assert.equal(writes, 1);
+    } finally {
+      transaction.mock.restore();
+      if (key === undefined) delete process.env.CAMERA_API_KEY; else process.env.CAMERA_API_KEY = key;
+    }
+  });
+
+  it('excludes disabled cameras in runtime queries and blocks direct AI configuration', async () => {
+    const key = process.env.CAMERA_API_KEY;
+    process.env.CAMERA_API_KEY = 'isolated-test-key';
+    const originalList = prisma.camera.findMany;
+    const originalFind = prisma.camera.findUnique;
+    prisma.camera.findMany = (async (query: any) => {
+      assert.deepEqual(query.where, { isActive: true, deletedAt: null });
+      return [];
+    }) as any;
+    prisma.camera.findUnique = (async () => ({ id: 'cam-1', deletedAt: null, isActive: false })) as any;
+    try {
+      const headers = { 'x-api-key': 'isolated-test-key' };
+      assert.equal((await fetch(`${base}/api/ai/runtime-config`, { headers })).status, 200);
+      assert.equal((await fetch(`${base}/api/cameras/cam-1/ai-config`, { headers })).status, 409);
+    } finally {
+      prisma.camera.findMany = originalList; prisma.camera.findUnique = originalFind;
+      if (key === undefined) delete process.env.CAMERA_API_KEY; else process.env.CAMERA_API_KEY = key;
     }
   });
 });

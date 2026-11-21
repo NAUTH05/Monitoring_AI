@@ -18,6 +18,7 @@ import type {
   TelegramChatInfo,
   TelegramClientLike,
   TelegramSendResult,
+  TelegramPhotoUpload,
 } from './telegram.types';
 
 const DEFAULT_BASE_URL = 'https://api.telegram.org';
@@ -175,18 +176,23 @@ export class TelegramClient implements TelegramClientLike {
   async sendPhoto(
     token: string,
     chatId: string,
-    photoUrl: string,
+    photoUrl: string | TelegramPhotoUpload,
     captionHtml: string,
   ): Promise<TelegramSendResult> {
+    let payload: Record<string, unknown> | FormData;
+    if (typeof photoUrl === 'string') {
+      payload = { chat_id: chatId, photo: photoUrl, caption: captionHtml, parse_mode: 'HTML' };
+    } else {
+      payload = new FormData();
+      payload.set('chat_id', chatId);
+      payload.set('caption', captionHtml);
+      payload.set('parse_mode', 'HTML');
+      payload.set('photo', new Blob([new Uint8Array(photoUrl.data)], { type: photoUrl.contentType }), photoUrl.filename);
+    }
     const result = await this.call<{ message_id: number; chat?: { id: number } }>(
       token,
       'sendPhoto',
-      {
-        chat_id: chatId,
-        photo: photoUrl,
-        caption: captionHtml,
-        parse_mode: 'HTML',
-      },
+      payload,
     );
 
     return {
@@ -242,7 +248,7 @@ export class TelegramClient implements TelegramClientLike {
 
   // ── Transport ─────────────────────────────────────────────────────────────
 
-  private async call<T>(token: string, method: string, payload: Record<string, unknown>): Promise<T> {
+  private async call<T>(token: string, method: string, payload: Record<string, unknown> | FormData): Promise<T> {
     if (!token) {
       throw new TelegramApiError('No bot token available', { kind: 'CONFIG' });
     }
@@ -285,7 +291,7 @@ export class TelegramClient implements TelegramClientLike {
   private async attempt<T>(
     token: string,
     method: string,
-    payload: Record<string, unknown>,
+    payload: Record<string, unknown> | FormData,
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -296,8 +302,8 @@ export class TelegramClient implements TelegramClientLike {
     try {
       res = await this.fetchImpl(`${this.baseUrl}/bot${token}/${method}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        headers: payload instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+        body: payload instanceof FormData ? payload : JSON.stringify(payload),
         signal: controller.signal,
       });
       // Always drain the body: an unconsumed body can crash the process later.
@@ -321,7 +327,11 @@ export class TelegramClient implements TelegramClientLike {
       body = null;
     }
 
-    if (res.ok && body?.ok !== false) {
+    if (res.ok && body?.ok === true && body.result !== undefined) {
+      if ((method === 'sendPhoto' || method === 'sendMessage') &&
+          typeof (body.result as { message_id?: number })?.message_id !== 'number') {
+        throw new TelegramApiError('Telegram returned no message id', { kind: 'API' });
+      }
       return body?.result as T;
     }
 

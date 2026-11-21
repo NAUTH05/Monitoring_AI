@@ -60,6 +60,7 @@ model Camera {
   /// column existed, `isActive = false` meant "deleted"; the migration backfills
   /// `deletedAt` for those rows so they do not reappear as deactivated cameras.
   deletedAt     DateTime?      @map("deleted_at")
+  monitoringPauses Json           @default("[]") @map("monitoring_pauses")
   lastHeartbeat DateTime?      @map("last_heartbeat")
   createdAt     DateTime       @default(now()) @map("created_at")
   updatedAt     DateTime       @updatedAt @map("updated_at")
@@ -417,6 +418,7 @@ model TelegramDeliveryLog {
   eventId           String?                @map("event_id")
   event             Event?                 @relation(fields: [eventId], references: [id], onDelete: Cascade)
   status            TelegramDeliveryStatus @default(PENDING)
+  mediaOutcome      String?                @map("media_outcome")
   telegramMessageId String?                @map("telegram_message_id")
   errorMessage      String?                @map("error_message")
   attemptCount      Int                    @default(0) @map("attempt_count")

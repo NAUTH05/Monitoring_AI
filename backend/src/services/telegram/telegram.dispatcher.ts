@@ -13,7 +13,8 @@
  *     backoff; permanent ones (bad chat, blocked bot, revoked token) stop
  *     immediately.
  */
-import { TelegramApiError } from './telegram.client';
+import { EvidenceError } from './telegram.evidence';
+import { TelegramApiError, redact } from './telegram.client';
 import { decryptToken } from './telegram.crypto';
 import { buildAlertMessage } from './telegram.formatter';
 import type {
@@ -21,12 +22,15 @@ import type {
   TelegramDeliveryJob,
   TelegramEventInfo,
   TelegramStore,
+  TelegramPhotoUpload,
+  TelegramDeliveryRecord,
 } from './telegram.types';
 
 /** Telegram captions are capped at 1024 characters. */
 const MAX_PHOTO_CAPTION = 1024;
 
 export interface TelegramDispatcherDeps {
+  resolvePhoto?: (event: TelegramEventInfo) => Promise<TelegramPhotoUpload>;
   store: TelegramStore;
   client: TelegramClientLike;
   dashboardUrl?: () => string | null;
@@ -137,7 +141,7 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
       return { enqueued };
     } catch (err) {
       // The event pipeline must not care. Log a sanitized line and move on.
-      logger.warn(`[telegram] enqueue failed: ${(err as Error)?.message ?? 'unknown error'}`);
+      logger.warn(`[telegram] enqueue failed: ${redact((err as Error)?.message ?? 'unknown error')}`);
       return { enqueued: 0, reason: 'error' };
     }
   }
@@ -146,7 +150,7 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
   async function deliver(
     job: TelegramDeliveryJob,
     attempt: number,
-  ): Promise<{ outcome: 'sent' | 'retry' | 'failed' | 'skipped'; error?: string; messageId?: string }> {
+  ): Promise<{ outcome: 'sent' | 'retry' | 'failed' | 'skipped'; error?: string; messageId?: string; mediaOutcome?: TelegramDeliveryRecord['mediaOutcome']; retryAfterMs?: number }> {
     const { delivery, bot, recipient, event } = job;
 
     if (!bot.isEnabled) return { outcome: 'skipped', error: 'Bot đã bị tắt' };
@@ -165,27 +169,40 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
     const message = buildAlertMessage(event, { dashboardUrl: dashboardUrl() });
 
     try {
-      let sent;
-      if (message.photoUrl && message.html.length <= MAX_PHOTO_CAPTION) {
+      let photo: string | TelegramPhotoUpload | null = message.photoUrl;
+      let mediaError: string | undefined;
+      const wantsPhoto = Boolean(deps.resolvePhoto || photo);
+      if (wantsPhoto) {
         try {
-          sent = await client.sendPhoto(token, recipient.chatId, message.photoUrl, message.html);
-        } catch (photoErr) {
-          // Evidence image unavailable (unreachable host, Telegram cannot fetch
-          // it, file expired) — degrade to text instead of losing the alert.
-          logger.warn(
-            `[telegram] sendPhoto failed for delivery ${delivery.id}, falling back to text: `
-            + `${(photoErr as Error)?.message ?? 'unknown'}`,
-          );
-          sent = await client.sendMessage(token, recipient.chatId, message.html);
+          if (deps.resolvePhoto) photo = await deps.resolvePhoto(event);
+          let caption = message.html.length <= MAX_PHOTO_CAPTION ? message.html : buildAlertMessage({
+            ...event,
+            camera: event.camera ? { ...event.camera, name: event.camera.name.slice(0, 30), location: event.camera.location?.slice(0, 30) } : null,
+          }, { dashboardUrl: (dashboardUrl()?.length ?? 0) <= 200 ? dashboardUrl() : null }).html;
+          if (caption.length > MAX_PHOTO_CAPTION) {
+            caption = buildAlertMessage({ ...event, camera: event.camera ? {
+              ...event.camera, name: event.camera.name.slice(0, 10), location: event.camera.location?.slice(0, 10),
+            } : null }).html;
+          }
+          const sent = await client.sendPhoto(token, recipient.chatId, photo!, caption);
+          return { outcome: 'sent', messageId: sent.messageId, mediaOutcome: 'PHOTO_SENT' };
+        } catch (err) {
+          const api = err instanceof TelegramApiError ? err : null;
+          if (api?.invalidToken || api?.kind === 'FORBIDDEN' || api?.kind === 'CHAT_NOT_FOUND' || api?.kind === 'RATE_LIMIT') throw err;
+          const retryable = err instanceof EvidenceError ? err.retryable : api?.retryable;
+          if (retryable && attempt < maxAttempts) {
+            return { outcome: 'retry', error: redact((err as Error).message, token), mediaOutcome: 'PHOTO_PENDING', retryAfterMs: api?.retryAfterMs };
+          }
+          mediaError = redact((err as Error)?.message ?? 'Photo failed', token);
+          logger.warn(`[telegram] delivery ${delivery.id}: ${mediaError}; sending text warning`);
         }
-      } else {
-        sent = await client.sendMessage(token, recipient.chatId, message.html);
       }
-
-      return { outcome: 'sent', messageId: sent.messageId };
+      const sent = await client.sendMessage(token, recipient.chatId,
+        message.html + (mediaError ? '\n\n⚠️ Evidence image could not be delivered.' : ''));
+      return { outcome: 'sent', messageId: sent.messageId, mediaOutcome: wantsPhoto ? 'PHOTO_FAILED' : 'TEXT_ONLY_SENT', error: mediaError };
     } catch (err) {
       const apiError = err instanceof TelegramApiError ? err : null;
-      const reason = (err as Error)?.message ?? 'Gửi thất bại';
+      const reason = redact((err as Error)?.message ?? 'Gửi thất bại', token);
 
       if (apiError?.invalidToken) {
         // Revoked token: flag + disable so the queue stops growing.
@@ -200,10 +217,10 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
       }
 
       if (apiError?.retryable) {
-        return { outcome: 'retry', error: reason };
+        return { outcome: 'retry', error: reason, retryAfterMs: apiError.retryAfterMs, mediaOutcome: deps.resolvePhoto || message.photoUrl ? 'PHOTO_PENDING' : undefined };
       }
 
-      return { outcome: 'failed', error: reason };
+      return { outcome: 'failed', error: reason, mediaOutcome: deps.resolvePhoto || message.photoUrl ? 'PHOTO_FAILED' : undefined };
     }
   }
 
@@ -250,7 +267,8 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
       await store.updateDeliveryLog(delivery.id, {
         status: 'SENT',
         telegramMessageId: outcome.messageId ?? null,
-        errorMessage: null,
+        errorMessage: outcome.error?.slice(0, 500) ?? null,
+        mediaOutcome: outcome.mediaOutcome,
         sentAt: now(),
         nextAttemptAt: null,
       });
@@ -271,8 +289,9 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
     if (outcome.outcome === 'retry' && attempt < maxAttempts) {
       await store.updateDeliveryLog(delivery.id, {
         status: 'PENDING',
+        mediaOutcome: outcome.mediaOutcome,
         errorMessage: (outcome.error ?? 'Tạm thời thất bại').slice(0, 500),
-        nextAttemptAt: new Date(now().getTime() + backoffMs(attempt)),
+        nextAttemptAt: new Date(now().getTime() + Math.max(backoffMs(attempt), outcome.retryAfterMs ?? 0)),
       });
       result.retried += 1;
       return;
@@ -280,6 +299,7 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
 
     await store.updateDeliveryLog(delivery.id, {
       status: 'FAILED',
+      mediaOutcome: outcome.mediaOutcome ?? (deps.resolvePhoto ? 'PHOTO_FAILED' : undefined),
       errorMessage: (outcome.error ?? 'Gửi thất bại').slice(0, 500),
       nextAttemptAt: null,
     });
@@ -293,7 +313,7 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
     try {
       jobs = await store.listDueDeliveries(now(), limit ?? batchSize);
     } catch (err) {
-      logger.error(`[telegram] could not read the delivery queue: ${(err as Error)?.message ?? ''}`);
+      logger.error(`[telegram] could not read the delivery queue: ${redact((err as Error)?.message ?? '')}`);
       return result;
     }
 
@@ -303,11 +323,11 @@ export function createTelegramDispatcher(deps: TelegramDispatcherDeps): Telegram
         await processJob(job, result);
       } catch (err) {
         // A single bad row must never stop the queue.
-        logger.error(`[telegram] delivery ${job.delivery.id} crashed: ${(err as Error)?.message ?? ''}`);
+        logger.error(`[telegram] delivery ${job.delivery.id} crashed: ${redact((err as Error)?.message ?? '')}`);
         await store
           .updateDeliveryLog(job.delivery.id, {
             status: 'FAILED',
-            errorMessage: ((err as Error)?.message ?? 'Worker error').slice(0, 500),
+            errorMessage: redact((err as Error)?.message ?? 'Worker error').slice(0, 500),
             nextAttemptAt: null,
           })
           .catch(() => undefined);
