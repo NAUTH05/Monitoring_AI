@@ -438,8 +438,8 @@ export function createFakeTelegramClient(options: {
   };
 }
 
-export const VALID_TOKEN = '123456789:AAHtestTokenValue_abcdefghijklmnop';
-export const SECOND_TOKEN = '987654321:BBKotherTokenValue_abcdefghijklmnop';
+export const VALID_TOKEN = '#';
+export const SECOND_TOKEN = '#';
 
 export function makeEvent(overrides: Partial<TelegramEventInfo> = {}): TelegramEventInfo {
   return {
