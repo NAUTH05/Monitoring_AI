@@ -1,0 +1,65 @@
+--- a/ai-cam/app/core/camera_worker.py	2026-11-25 09:29:17.911186896 +0700
++++ b/ai-cam/app/core/camera_worker.py	2026-11-25 09:29:17.925401492 +0700
+@@ -28,6 +28,11 @@
+ from .capture import CaptureThread
+ from .frame_buffer import LatestFrame
+ 
++try:  # mai-bench: log thực nghiệm, chỉ bật khi đặt biến môi trường MAI_BENCH_LOG_DIR
++    from mai_bench.hook import FrameLogger as _MaiBenchLogger
++except Exception:  # mai-bench chưa cài: bỏ qua, không ảnh hưởng hệ thống
++    _MaiBenchLogger = None
++
+ 
+ class CameraWorker:
+     def __init__(
+@@ -73,6 +78,9 @@
+         self._started_at = time.time()
+ 
+         self.processed_frames = 0
++        self._bench = _MaiBenchLogger.from_env(self.camera_id) if _MaiBenchLogger else None
++        self._bench_tc = None
++        self._bench_seq = None
+         self.events_written = 0
+         self.last_detection_count = 0
+         self.last_event_type: Optional[str] = None
+@@ -101,6 +109,8 @@
+             except Exception as exc:
+                 self.logger.warning("Failed to finalize evidence session: %s", exc)
+             self._session = None
++        if self._bench is not None:
++            self._bench.close()
+         self.capture.stop()
+         if self.capture.is_alive():
+             self.capture.join(timeout=5)
+@@ -121,9 +131,11 @@
+         if frame is None or seq == self._last_processed_seq:
+             return
+         self._last_processed_seq = seq
++        self._bench_tc, self._bench_seq = _ts, seq
+         self._process_frame(frame)
+ 
+     def _process_frame(self, frame: np.ndarray) -> None:
++        _bench_t0 = time.perf_counter()
+         try:
+             result = self.task.process(frame)
+         except Exception as exc:
+@@ -131,6 +143,9 @@
+             self.logger.exception("Task processing failed (%s): %s", self.name, exc)
+             return
+ 
++        if self._bench is not None:
++            self._bench.frame(time.time(), self._bench_tc, self._bench_seq,
++                              (time.perf_counter() - _bench_t0) * 1000.0, result)
+         self.processed_frames += 1
+         self.last_detection_count = int(result.get("count", 0))
+         try:
+@@ -203,6 +218,9 @@
+             camera_id=self.camera_id,
+         )
+ 
++        if self._bench is not None:
++            self._bench.event(event_id, backend_event_id, event_time)
++
+         if getattr(self.task, "supports_evidence_session", False) and annotated is not None:
+             self._session = EvidenceSession(
+                 self.settings,

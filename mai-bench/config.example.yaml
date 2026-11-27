@@ -1,0 +1,44 @@
+# Cấu hình mai-bench. Đường dẫn tương đối tính theo thư mục chứa tệp này.
+project:
+  out_dir: runs/exp1
+
+# PHẢI khớp với ai-cam/.env của máy triển khai khi đo
+fsm:
+  f: 5.0            # AI_PROCESSING_FPS
+  person_conf: 0.35 # PERSON_CONF_THRESH
+  tau: 0.15         # INTRUSION_OVERLAP_THRESHOLD
+  N: 3              # INTRUSION_MIN_INSIDE_FRAMES
+  Td_ms: 1000       # INTRUSION_DWELL_MS
+  Tc_ms: 5000       # INTRUSION_EVENT_COOLDOWN_MS
+  M: 5              # INTRUSION_ROI_EXIT_FRAMES
+  L: 30             # INTRUSION_TRACK_LOST_FRAMES
+
+data:
+  videos_dir: data/videos
+  videos_csv: data/videos.csv        # video,phien,split,camera_id,roi_file[,frames_csv]
+  labels_csv: data/labels.csv        # video,event_id,t_start_s,t_end_s,tang[,so_nguoi]
+  negatives_csv: data/negatives.csv  # video,t_start_s,t_end_s,tang
+
+replay:
+  model: ../Monitoring_AI/ai-cam/models/intrusion/person_model.pt   # PERSON_MODEL_PATH
+  person_class: 0
+  imgsz: 640
+  device: 0          # 0 = GPU đầu tiên, "cpu" nếu không có GPU
+  half: false        # true nếu USE_FP16 trên máy triển khai
+  tracker: bytetrack.yaml
+
+eval:
+  delta_s: 3.0                   # δ – cố định TRƯỚC khi chạy
+  bootstrap: 2000
+  seed: 2026
+  tau_grid: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50]
+  td_grid_ms: [500, 950, 1000, 1500, 2000]
+  select: f1                     # hoặc recall_at_fa
+  max_fa_per_h: 1.0              # dùng khi select = recall_at_fa
+
+live:
+  hook_log_dir: data/hook_logs   # = MAI_BENCH_LOG_DIR trên máy AI-Cam (chép về đây)
+  db_url: postgresql://user:pass@localhost:5432/monitoring
+  backend_logs: [data/backend_logs/backend-out*.log]   # log pm2 của backend
+  storage_root: ../Monitoring_AI/ai-cam/storage        # nơi lưu ảnh bằng chứng (nếu image_url là đường dẫn cục bộ)
+  scale_csv: data/scale.csv      # tag,cameras,start_epoch,end_epoch (Bảng 7)
