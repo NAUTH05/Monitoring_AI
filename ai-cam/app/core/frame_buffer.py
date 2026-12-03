@@ -37,3 +37,7 @@ class LatestFrame:
         """Acquisition time on the same monotonic clock as inference scheduling."""
         with self._lock:
             return self._frame, self._monotonic_timestamp, self._sequence
+
+    def sample_details(self):
+        with self._lock:
+            return self._frame,self._timestamp,self._monotonic_timestamp,self._sequence

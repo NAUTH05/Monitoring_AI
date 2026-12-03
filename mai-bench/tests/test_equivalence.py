@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mai_bench.fsm import FsmParams, Roi, Tracker, _load_repo_state  # noqa: E402
+from mai_bench.fsm import FsmParams, Roi, Tracker, _load_repo_state, repo_tracker  # noqa: E402
 
-REPO = os.getenv("MAI_REPO", str(Path(__file__).resolve().parents[2] / "repo"))
-need_repo = pytest.mark.skipif(not (Path(REPO) / "ai-cam").exists(), reason="không thấy repo Monitoring_AI")
+REPO = os.getenv("MAI_REPO", str(Path(__file__).resolve().parents[2]))
+assert (Path(REPO)/"ai-cam").is_dir(), "Required repo missing: compatibility cannot be skipped"
 
 
 def _scenarios(seed, n_tracks=6, n_frames=600, f=5.0, jitter=True):
@@ -29,7 +29,6 @@ def _scenarios(seed, n_tracks=6, n_frames=600, f=5.0, jitter=True):
         yield k, t, obs
 
 
-@need_repo
 @pytest.mark.parametrize("seed", range(8))
 @pytest.mark.parametrize("prm", [dict(), dict(min_inside_frames=1, intrusion_dwell_ms=0),
                                  dict(min_inside_frames=6, intrusion_dwell_ms=950, roi_exit_frames=2),
@@ -40,17 +39,20 @@ def test_fsm_matches_repo(seed, prm):
     real = IT(IC(overlap_threshold=p.overlap_threshold, min_inside_frames=p.min_inside_frames,
                  intrusion_dwell_ms=p.intrusion_dwell_ms, event_cooldown_ms=p.event_cooldown_ms,
                  roi_exit_frames=p.roi_exit_frames, track_lost_frames=p.track_lost_frames))
-    mine = Tracker(p)
+    # Test the true-state adapter, not the historical manuscript implementation.
+    mine = repo_tracker(REPO,p)
     n_emit = 0
     for k, t, obs in _scenarios(seed):
         a = {tid for tid, d in real.tick(k, t, obs).items() if d.emit}
         b = mine.tick(k, t, obs)
         assert a == b, (k, t, a, b)
+        for tid in real._tracks:
+            assert mine.real.state_of(tid)==real.state_of(tid)
+        assert mine.real.active_track_ids()==real.active_track_ids()
         n_emit += len(a)
     assert n_emit > 0
 
 
-@need_repo
 def test_geometry_matches_repo():
     spec = importlib.util.spec_from_file_location("g", Path(REPO) / "ai-cam/app/tasks/intrusion/geometry.py")
     g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)

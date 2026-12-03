@@ -1,11 +1,8 @@
-"""Bản sao trung thực máy trạng thái xâm nhập của AI-Cam (app/tasks/intrusion/state.py)
-và hình học ROI (app/tasks/intrusion/geometry.py), cộng các biến thể cho thí nghiệm.
+"""HISTORICAL manuscript-4b FSM, not the deployed dev policy.
+The actual pose/bbox/rider/continuity task is loaded by production.py.
 
-- Chế độ "repo": nếu truyền --repo trỏ tới thư mục Monitoring_AI, dùng trực tiếp
-  IntrusionTracker của repo cho C2 (đảm bảo đúng tuyệt đối với code đang chạy).
-- Chế độ "builtin": dùng bản sao dưới đây (đã kiểm thử khớp với repo, xem tests/).
-
-Thời gian truyền vào là thời gian VIDEO (ms), không phải đồng hồ máy.
+Research variants use recorded FSM observation time in milliseconds. repo_tracker is a separate
+state-only adapter used by unit tests; production.py implements full-task replay.
 """
 from __future__ import annotations
 
@@ -39,7 +36,7 @@ class _Rec:
 
 
 class Tracker:
-    """Giống IntrusionTracker.tick(): trả về tập track_id phát sự kiện ở khung này."""
+    """Historical 4b tracker; never a claim of current dev equivalence."""
 
     def __init__(self, p: FsmParams):
         self.p = p
@@ -90,7 +87,7 @@ def _load_repo_state(repo: str):
 
 
 def repo_tracker(repo: str, p: FsmParams):
-    """Trả về IntrusionTracker thật của repo (chỉ dùng cho C2), bọc cùng giao diện tick()."""
+    """Native state-only adapter for equivalence tests; not a research C2 override."""
     IntrusionConfig, IntrusionTracker = _load_repo_state(repo)
 
     cfg = IntrusionConfig(overlap_threshold=p.overlap_threshold, min_inside_frames=p.min_inside_frames,
@@ -99,9 +96,13 @@ def repo_tracker(repo: str, p: FsmParams):
     real = IntrusionTracker(cfg)
 
     class _W:
-        def tick(self, k, now_ms, obs):
-            d = real.tick(k, now_ms, obs)
-            return {tid for tid, dec in d.items() if dec.emit}
+        def __init__(self):
+            self.real=real
+            self.decisions={}
+
+        def tick(self, k, now_ms, obs, reliable_ids=None):
+            self.decisions = real.tick(k, now_ms, obs,reliable_ids)
+            return {tid for tid, dec in self.decisions.items() if dec.emit}
     return _W()
 
 
@@ -152,4 +153,7 @@ def load_roi_json(path: str):
             pts.append((float(it[0]), float(it[1])))
     if len(pts) < 3:
         raise ValueError(f"ROI không hợp lệ: {path}")
-    return [(min(1, max(0, x)), min(1, max(0, y))) for x, y in pts]
+    if not np.isfinite(pts).all() or any(not (0<=x<=1 and 0<=y<=1) for x,y in pts):
+        raise ValueError('ROI coordinates must be finite and normalized; do not silently clamp an export')
+    if abs(cv2.contourArea(np.asarray(pts,dtype=np.float32)))<=1e-9:raise ValueError('ROI has zero area')
+    return pts

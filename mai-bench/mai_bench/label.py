@@ -113,10 +113,15 @@ def run(cfg: dict, video: str, annotator: str | None = None) -> None:
     cap.release(); cv2.destroyAllWindows()
     _append(lab_path, ["video", "event_id", "t_start_s", "t_end_s", "tang", "so_nguoi", "annotator"], events)
     _append(neg_path, ["video", "t_start_s", "t_end_s", "tang"], negs)
+    from .provenance import write_manifest,sha256
+    write_manifest(cfg,'label',{'annotator':annotator,'video':video,
+                              'label_sha256':sha256(lab_path),'negative_sha256':sha256(neg_path),
+                              'review_coverage':'NOT INFERRED: declare reviewed intervals separately'})
     print(f"[label] lưu {len(events)} sự kiện → {lab_path.name}, {len(negs)} đoạn âm tính → {neg_path.name}")
 
 
 def _append(path: Path, header, rows) -> None:
+    path.parent.mkdir(parents=True,exist_ok=True)
     new = not path.exists()
     with open(path, "a", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
@@ -126,20 +131,51 @@ def _append(path: Path, header, rows) -> None:
 
 
 def kappa(cfg: dict, a: str, b: str, window: float = 1.0) -> dict:
-    """Cohen's κ giữa hai người gán nhãn trên các cửa sổ 1 giây."""
+    """Binary midpoint agreement on explicitly shared, completely reviewed windows."""
+    import json
     import pandas as pd
-    from sklearn.metrics import cohen_kappa_score
+    from .common import out_dir
+    from .provenance import write_manifest,sha256
 
+    if a==b or not np.isfinite(window) or window<=0:raise ValueError('Two different annotators and positive window required')
     base = p(cfg, cfg["data"]["labels_csv"])
-    A = pd.read_csv(base.with_name(f"{base.stem}_{a}.csv"))
-    B = pd.read_csv(base.with_name(f"{base.stem}_{b}.csv"))
-    ya, yb = [], []
-    for vid in sorted(set(A.video) & set(B.video)):
-        hi = max(A[A.video == vid].t_end_s.max(), B[B.video == vid].t_end_s.max()) + 5
-        grid = np.arange(0, hi, window) + window / 2
-        for D, y in ((A, ya), (B, yb)):
-            L = D[D.video == vid]
-            y += [int(((L.t_start_s <= g) & (g <= L.t_end_s)).any()) for g in grid]
-    k = cohen_kappa_score(ya, yb)
-    print(f"[kappa] {a} vs {b}: κ = {k:.3f} trên {len(ya)} cửa sổ {window:g}s")
-    return {"kappa": float(k), "windows": len(ya)}
+    files=[base.with_name(f'{base.stem}_{name}.csv') for name in (a,b)]
+    A,B=[pd.read_csv(file) for file in files]
+    coverage=cfg['data'].get('review_coverage_csv')
+    if not coverage:raise ValueError('kappa requires data.review_coverage_csv; absence of positive labels is not evidence of review')
+    reviewed=pd.read_csv(p(cfg,coverage))
+    if not {'video','annotator','t_start_s','t_end_s'}<=set(reviewed):raise ValueError('Invalid review coverage schema')
+    for data in (A,B,reviewed):
+        if not set(data.video)<=set(videos(cfg).video):raise ValueError('Unknown video in annotation/coverage')
+        if not np.isfinite(data[['t_start_s','t_end_s']].to_numpy(float)).all() or (data.t_start_s<0).any() or (data.t_end_s<=data.t_start_s).any():
+            raise ValueError('Invalid annotation/coverage intervals')
+    ya,yb,cohort=[],[],[]
+    for vid in sorted(reviewed.video.unique()):
+        shared=[]
+        for x in reviewed[(reviewed.video==vid)&(reviewed.annotator==a)].itertuples():
+            for y in reviewed[(reviewed.video==vid)&(reviewed.annotator==b)].itertuples():
+                lo,hi=max(x.t_start_s,y.t_start_s),min(x.t_end_s,y.t_end_s)
+                if hi>lo:shared.append((lo,hi))
+        merged=[]
+        for lo,hi in sorted(shared):
+            if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(hi,merged[-1][1]))
+            else:merged.append((lo,hi))
+        for lo,hi in merged:
+            grid=np.arange(lo+window/2,hi-window/2+1e-9,window)
+            cohort.append({'video':vid,'start_s':lo,'end_s':hi,'windows':len(grid)})
+            for data,target in ((A,ya),(B,yb)):
+                intervals=data[data.video==vid]
+                target.extend(int(((intervals.t_start_s<=g)&(g<intervals.t_end_s)).any()) for g in grid)
+    if not ya:raise ValueError('No complete windows jointly reviewed by these annotators')
+    x,y=np.asarray(ya),np.asarray(yb)
+    agreement=float((x==y).mean()); pa=float(x.mean());pb=float(y.mean())
+    expected=pa*pb+(1-pa)*(1-pb)
+    k=(agreement-expected)/(1-expected) if expected<1 else None
+    result={'status':'MEASURED' if k is not None else 'UNDEFINED_CONSTANT_LABELS','kappa':k,
+            'windows':len(ya),'window_s':window,'midpoint_definition':'one binary intrusion-presence label per full shared window',
+            'annotators':[a,b],'positive_prevalence':[pa,pb],'observed_agreement':agreement,'cohort':cohort,
+            'annotation_sha256':[sha256(file) for file in files],'coverage_sha256':sha256(p(cfg,coverage))}
+    result['provenance']=write_manifest(cfg,'kappa')
+    (out_dir(cfg,'report')/'inter_annotator_agreement.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+    print(f'[kappa] {a} vs {b}: {k}; {len(ya)} jointly reviewed windows')
+    return result

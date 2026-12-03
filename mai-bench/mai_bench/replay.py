@@ -1,96 +1,129 @@
-"""Chạy lại video đã ghi qua YOLO + ByteTrack, ĐÚNG điều kiện vận hành:
-- lấy mẫu khung theo tốc độ f dựa trên dấu thời gian VIDEO (không phải mọi khung);
-- cùng mô hình, ngưỡng tin cậy, tracker như AI-Cam.
-
-Kết quả: detections/<video>.jsonl.gz
-  dòng 1: {"meta": {...}}
-  mỗi dòng sau: {"k": chỉ số khung xử lý, "t": giây (video), "ti": ms suy luận,
-                 "tr": [[track_id, x1, y1, x2, y2, conf], ...]}
-Các luật C0–C5 sau đó tính lại từ tệp này, không cần chạy lại mô hình.
-"""
+"""Versioned tracking cache. Fixed offline cadence is not a live FPS claim."""
 from __future__ import annotations
 
 import gzip
 import json
+import logging
 import time
-from pathlib import Path
 
 import cv2
+import pandas as pd
 
 from .common import det_path, p, videos
+from .production import ProductionAdapter, camera_policy, settings_for, modules
+from .provenance import sha256, write_manifest, replay_fingerprint
 
 
-def replay_video(cfg: dict, video_path: Path, out_path: Path, model) -> dict:
-    r = cfg["replay"]
-    f = float(cfg["fsm"]["f"])
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise SystemExit(f"Không mở được video: {video_path}")
-    fps_src = cap.get(cv2.CAP_PROP_FPS) or 0.0
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    meta = {"video": video_path.name, "fps_src": fps_src, "f": f, "w": w, "h": h,
-            "model": str(r["model"]), "conf": cfg["fsm"]["person_conf"], "tracker": r.get("tracker", "bytetrack.yaml"),
-            "imgsz": r.get("imgsz"), "created": time.strftime("%Y-%m-%d %H:%M:%S")}
-    try:  # reset trạng thái tracker giữa các video
-        model.predictor = None
-    except Exception:
-        pass
-    kwargs = {"persist": True, "tracker": meta["tracker"], "conf": float(cfg["fsm"]["person_conf"]),
-              "classes": [int(r.get("person_class", 0))], "verbose": False}
-    if r.get("device") is not None:
-        kwargs["device"] = r["device"]
-    if r.get("imgsz"):
-        kwargs["imgsz"] = int(r["imgsz"])
-    if r.get("half"):
-        kwargs["half"] = True
-
-    n_in = n_proc = 0
-    next_ms = 0.0
-    step = 1000.0 / f
-    tmp = out_path.with_name(out_path.name + ".part")   # chỉ đổi tên khi chạy xong → không để lại tệp dở
-    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
-        fh.write(json.dumps({"meta": meta}) + "\n")
-        while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            n_in += 1
-            t_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-            if fps_src > 0 and t_ms <= 0 and n_in > 1:  # một số container không trả POS_MSEC
-                t_ms = (n_in - 1) * 1000.0 / fps_src
-            if t_ms + 1e-6 < next_ms:
-                continue
-            next_ms += step
-            while next_ms <= t_ms:  # bù khi video có khoảng trống
-                next_ms += step
-            t0 = time.perf_counter()
-            res = model.track(frame, **kwargs)[0]
-            ti = (time.perf_counter() - t0) * 1000.0
-            tr = []
-            if res.boxes is not None and res.boxes.id is not None:
-                for b, i, c in zip(res.boxes.xyxy.cpu().tolist(), res.boxes.id.int().cpu().tolist(),
-                                   res.boxes.conf.cpu().tolist()):
-                    tr.append([int(i), round(b[0], 1), round(b[1], 1), round(b[2], 1), round(b[3], 1), round(c, 3)])
-            fh.write(json.dumps({"k": n_proc, "t": round(t_ms / 1000.0, 4), "ti": round(ti, 2), "tr": tr}) + "\n")
-            n_proc += 1
-    cap.release()
-    tmp.replace(out_path)
-    return {"video": video_path.name, "frames_in": n_in, "frames_processed": n_proc}
+def tracked_packet(result):
+    records = []
+    if result.boxes is not None and result.boxes.id is not None:
+        boxes = result.boxes
+        poses = result.keypoints.data.tolist() if getattr(result, "keypoints", None) is not None else None
+        for index, (box, tid, conf, cls) in enumerate(zip(boxes.xyxy.tolist(), boxes.id.tolist(), boxes.conf.tolist(), boxes.cls.tolist())):
+            row = {"track_id":int(tid), "box":box, "confidence":float(conf), "class_id":int(cls)}
+            if poses is not None: row["keypoints"] = poses[index]
+            records.append(row)
+    return records
 
 
-def run(cfg: dict, only: list | None = None, force: bool = False) -> None:
-    from ultralytics import YOLO  # chỉ cần khi replay
-
-    r = cfg["replay"]
-    vids = videos(cfg)
+def run(cfg, only=None, force=False):
+    from .check import validate
+    validate(cfg)
+    import random
+    import numpy as np
+    import torch
+    seed=int(cfg.get('eval',{}).get('seed',2026))
+    random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
+    modules(cfg)
+    from app.core.model_registry import ModelRegistry
+    from app.tasks.intrusion.state import IntrusionConfig
+    from .fsm import load_roi_json
+    settings = settings_for(cfg)
+    registry = ModelRegistry(settings, logging.getLogger("mai-bench"))
+    registry.load([])
+    mode = cfg.get("replay", {}).get("mode", "fixed_cadence_offline")
+    if mode not in {"fixed_cadence_offline", "observed_cadence"}: raise ValueError("Unknown replay cadence mode")
+    provenance = write_manifest(cfg,"replay",{"cadence_mode":mode,"timing_scope":"offline task processing, no live performance claim"})
+    selected = videos(cfg)
     if only:
-        vids = vids[vids.video.isin(only)]
-    vdir = p(cfg, cfg["data"]["videos_dir"])
-    for _, row in vids.iterrows():
-        out = det_path(cfg, row.video)
-        if out.exists() and not force:
-            print(f"[bỏ qua] {row.video} đã có {out.name}")
-            continue
-        model = YOLO(str(p(cfg, r["model"])), task="detect")  # tracker mới cho mỗi video
-        info = replay_video(cfg, vdir / row.video, out, model)
-        print(f"[replay] {info['video']}: {info['frames_processed']} khung xử lý / {info['frames_in']} khung gốc")
+        selected = selected[selected.video.isin(only)]
+        if set(only) != set(selected.video): raise ValueError("Unknown requested video")
+    for row in selected.to_dict("records"):
+        video, target = row["video"], det_path(cfg,row["video"])
+        if target.exists() and not force: raise FileExistsError(f"Replay exists: {target}; choose another run or explicitly --force")
+        cap = cv2.VideoCapture(str(p(cfg,cfg["data"]["videos_dir"])/video))
+        if not cap.isOpened(): raise ValueError(f"Cannot decode {video}")
+        source_fps = float(cap.get(cv2.CAP_PROP_FPS))
+        width,height = int(cap.get(3)),int(cap.get(4))
+        roi = load_roi_json(str(p(cfg,row["roi_file"])))
+        policy = camera_policy(cfg,row)
+        config = IntrusionConfig.for_camera(settings,policy)
+        session = registry.new_pose_session() if config.spatial_mode == "pose" else registry.new_detection_session()
+        names = registry._read_names(session.model)
+        keep = [k for k,v in names.items() if v.lower() == "person" or (config.rider_aware and v.lower() in {"bicycle","motorcycle"})]
+        if not any(names[k].lower() == "person" for k in keep): raise ValueError("Checkpoint has no person class")
+        adapter = ProductionAdapter(cfg,roi,width,height,names,row)
+        fps = float(policy.get("processingFps",settings.processing_fps))
+        cadence = None
+        if mode == "observed_cadence":
+            cadence = pd.read_csv(p(cfg,row["cadence_csv"]))
+            required = {"source_frame_index","t_video_s","capture_monotonic_s","processing_started_epoch_s","source_sequence","stale"}
+            if not required <= set(cadence): raise ValueError(f"Observed cadence requires {sorted(required)}")
+            if cadence.source_frame_index.duplicated().any() or not cadence.capture_monotonic_s.is_monotonic_increasing:
+                raise ValueError("Duplicate frame mapping or reversed acquisition clock")
+            for field in ('t_video_s','capture_monotonic_s','processing_started_epoch_s','source_frame_index','source_sequence'):
+                values=cadence[field].to_numpy(float)
+                if not np.isfinite(values).all() or (np.diff(values)<=0).any():raise ValueError('Observed cadence requires finite, strictly increasing '+field)
+            if not cadence.stale.astype(str).str.lower().isin(['true','false','1','0']).all():raise ValueError('Invalid stale flag')
+        source = str(registry.pose_source if config.spatial_mode == 'pose' else registry.person_source)
+        meta = {"schema_version":2,"video":video,"camera_id":row["camera_id"],"w":width,"h":height,
+                "fps_src":source_fps,"f":fps,"mode":mode,"class_names":names,"effective_config":adapter.effective_config,
+                "model":source,"checkpoint_sha256":sha256(source),"manifest_id":provenance["manifest_id"],
+                "input_fingerprint":replay_fingerprint(cfg,row),"configured_checkpoints":provenance['model_checkpoints'],
+                "policy":policy,"data_kind":cfg["project"].get("data_kind","UNVERIFIED"),
+                "duration_s":min(float(cap.get(cv2.CAP_PROP_FRAME_COUNT))/source_fps,float(cfg.get('replay',{}).get('max_seconds',float('inf')))) if source_fps>0 else None}
+        tmp = target.with_name(target.name+".part")
+        next_t=0.; index=-1; processed=0; last_pts=-1.
+        requests = iter(cadence.to_dict("records")) if cadence is not None else None
+        end_s = cfg.get("replay",{}).get("max_seconds")
+        try:
+            with gzip.open(tmp,"wt",encoding="utf-8") as handle:
+                handle.write(json.dumps({"meta":meta})+"\n")
+                while True:
+                    mapped = next(requests,None) if requests is not None else None
+                    if requests is not None and mapped is None: break
+                    if mapped is not None: cap.set(cv2.CAP_PROP_POS_FRAMES,int(mapped["source_frame_index"]))
+                    ok,frame = cap.read()
+                    if not ok: break
+                    index = int(mapped["source_frame_index"]) if mapped else index+1
+                    pts = float(mapped["t_video_s"]) if mapped else cap.get(cv2.CAP_PROP_POS_MSEC)/1000.
+                    if pts <= last_pts:
+                        if source_fps <= 0: raise ValueError("No monotonic PTS or FPS fallback")
+                        pts=index/source_fps
+                    last_pts=pts
+                    if end_s is not None and pts >= float(end_s): break
+                    if mapped is None and pts+1e-8 < next_t: continue
+                    if mapped is None:
+                        next_t+=1/fps
+                        while next_t <= pts: next_t+=1/fps
+                    packet={"k":processed,"t":pts,"source_frame_index":index,
+                            "source_sequence":int(mapped["source_sequence"]) if mapped else index+1,
+                            "capture_epoch_s":mapped.get('capture_epoch_s') if mapped else None,"capture_monotonic_s":float(mapped["capture_monotonic_s"]) if mapped else None,
+                            "fsm_observed_ms":float(mapped["capture_monotonic_s"])*1000 if mapped else pts*1000,
+                            "stale":str(mapped["stale"]).lower() in {"true","1"} if mapped else False,
+                            "processing_started_epoch_s":time.time(),"tracked":[]}
+                    before=time.perf_counter()
+                    if not packet["stale"]:
+                        detection=session.track(frame,conf=config.person_conf,classes=keep,**registry.yolo_predict_kwargs())
+                        packet["tracked"]=tracked_packet(detection)
+                    packet["ti"]=(time.perf_counter()-before)*1000
+                    packet["processing_ended_epoch_s"]=time.time()
+                    packet["observed_processing_started_epoch_s"]=mapped["processing_started_epoch_s"] if mapped else None
+                    packet["yolo_diagnostics"]=session.last_diagnostics
+                    packet["production_result"]=adapter.process(packet)
+                    packet["tr"]=[[d["track_id"],*d["box"],d["confidence"]] for d in packet["tracked"] if names[d["class_id"]].lower()=="person"]
+                    handle.write(json.dumps(packet)+"\n")
+                    if not packet["stale"]: processed+=1
+        finally: cap.release()
+        tmp.replace(target)
+        print(f"[replay] {video}: {processed} observations, {mode}; not measured live FPS")

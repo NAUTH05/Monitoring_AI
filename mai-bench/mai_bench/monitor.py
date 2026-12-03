@@ -1,4 +1,4 @@
-"""Ghi tài nguyên hệ thống theo thời gian (Bảng 7): CPU, RAM, GPU.
+"""Ghi tài nguyên hệ thống theo thời gian (Bảng 8): CPU, RAM, GPU.
 
 python -m mai_bench monitor -c config.yaml --tag cams4 --interval 1
 Dừng bằng Ctrl+C. Mỗi lần chạy ứng với một mức số camera (tag), ghi <out>/monitor/<tag>.csv
@@ -28,7 +28,12 @@ def _gpu():
 
 
 def run(cfg: dict, tag: str, interval: float = 1.0) -> None:
+    import re
+    if not re.fullmatch('[A-Za-z0-9_-]+',tag) or interval<=0:raise ValueError('Safe tag and positive interval required')
     path = out_dir(cfg, "monitor") / f"{tag}.csv"
+    if path.exists():raise FileExistsError('Choose a new monitor trial tag')
+    from .provenance import write_manifest
+    write_manifest(cfg,'monitor',{'tag':tag,'interval_s':interval,'resource_scope':'whole host; GPU index 0'})
     print(f"[monitor] ghi {path} – Ctrl+C để dừng")
     psutil.cpu_percent(None)
     with open(path, "w", newline="") as fh:

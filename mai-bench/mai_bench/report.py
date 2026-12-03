@@ -1,321 +1,250 @@
-"""Tính toàn bộ số liệu cho phần thực nghiệm và xuất theo đúng các mục cần điền trong bài.
-
-Đầu ra trong <out>/report/:
-  results.json      : mọi giá trị (máy đọc được)
-  results.md        : bảng tra cứu "mục trong bài → giá trị" để điền vào bản thảo
-  table6.csv, table6_strata.csv, table7.csv, mcnemar.csv, sweep_val.csv
-  fig6_pr.png       : đường cong precision – recall theo τ (Hình 6)
-"""
+"""Manuscript 4a evidence exports; missing measurements remain explicit."""
 from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import metrics as M
-from .common import CONFIGS, det_path, labels, negatives, out_dir, p, read_jsonl_gz, videos
-from .rules import alerts_for_video
+from .check import validate
+from .common import CONFIGS,det_path,labels,negatives,out_dir,read_jsonl_gz,videos
+from .rules import alerts_for_video,production_alerts
+from .provenance import write_manifest,sha256,verify_cache
 
 
-def _durations(vids: pd.DataFrame, cfg: dict) -> dict:
-    d = {}
-    for v in vids.video:
-        path = det_path(cfg, v)
-        if not path.exists():
-            continue
-        last = 0.0; ti = []
-        for i, r in enumerate(read_jsonl_gz(path)):
-            if i == 0:
-                continue
-            last = r["t"]; ti.append(r["ti"])
-        d[v] = (last, ti)
-    return d
+def _clean(value):
+    if isinstance(value,dict):return {str(k):_clean(v) for k,v in value.items()}
+    if isinstance(value,(list,tuple)):return [_clean(v) for v in value]
+    if isinstance(value,(float,np.floating)) and not math.isfinite(value):return None
+    if isinstance(value,np.generic):return value.item()
+    return value
 
 
-def _alerts(cfg, vids, cname, repo=None, **ov) -> pd.DataFrame:
-    rows = []
-    for _, v in vids.iterrows():
-        if det_path(cfg, v.video).exists():
-            rows += alerts_for_video(cfg, v.video, v.roi_file, cname, repo=repo, **ov)
-    return pd.DataFrame(rows, columns=["video", "config", "t_alert_s", "track_id"])
+def _alerts(cfg,rows,variant,**override):
+    values=[]
+    for row in rows.to_dict("records"):
+        if variant=="DEV_DECLARED":values+=production_alerts(cfg,row["video"],row)
+        else:values+=alerts_for_video(cfg,row["video"],row["roi_file"],variant,**override)
+    return pd.DataFrame(values,columns=["video","config","t_alert_s","track_id"])
 
 
-def _fmt(x, nd=3):
-    if x is None or (isinstance(x, float) and (math.isnan(x) or math.isinf(x))):
-        return "—"
-    if isinstance(x, (tuple, list)):
-        return "[" + ", ".join(_fmt(y, nd) for y in x) + "]"
-    if isinstance(x, float):
-        return f"{x:.{nd}f}".replace(".", ",")
-    return str(x)
+def duration(cfg,rows):
+    seconds=0
+    for video in rows.video:
+        it=read_jsonl_gz(det_path(cfg,video));meta=next(it)["meta"]
+        frames=list(it)
+        if not frames:raise ValueError("Empty replay cache cannot define evaluation exposure")
+        seconds+=float(meta.get("duration_s",frames[-1]["t"]+1/meta["f"]))
+    return seconds/3600
 
 
-def run(cfg: dict, repo: str | None = None) -> dict:
-    E = cfg["eval"]; F = cfg["fsm"]
-    delta, seed = float(E["delta_s"]), int(E.get("seed", 2026))
-    out = out_dir(cfg, "report")
-    vids, lab, neg = videos(cfg), labels(cfg), negatives(cfg)
-    dur = _durations(vids, cfg)
-    res: dict = {"config": {k: F[k] for k in ("f", "person_conf", "tau", "N", "Td_ms", "Tc_ms", "M", "L")},
-                 "delta_s": delta}
-
-    # ── dữ liệu ──────────────────────────────────────────────────────────
-    hours = {s: sum(dur[v][0] for v in vids[vids.split == s].video if v in dur) / 3600 for s in vids.split.unique()}
-    ti_all = np.concatenate([np.array(dur[v][1]) for v in dur]) if dur else np.array([np.nan])
-    res["data"] = {"cameras": int(vids.camera_id.nunique()), "sessions": int(vids.phien.nunique()),
-                   "videos": int(len(vids)), "hours_by_split": hours,
-                   "hours_total": float(sum(hours.values())),
-                   "events_by_split": lab.groupby("split").size().to_dict(),
-                   "events_by_stratum_test": lab[lab.split == "test"].groupby("tang").size().to_dict(),
-                   "split_ratio_by_sessions": vids.groupby("split").phien.nunique().to_dict()}
-    res["replay"] = {"t_inf_p50_ms": float(np.nanpercentile(ti_all, 50)), "t_inf_p95_ms": float(np.nanpercentile(ti_all, 95))}
-
-    # ── quét τ, T_d trên validation ───────────────────────────────────────
-    sel = {}
-    vval, lval = vids[vids.split == "val"], lab[lab.split == "val"]
-    sweep_rows = []
-    if len(vval) and len(lval):
-        for cname in ("C2", "C3", "C4", "C5"):
-            taus = E["tau_grid"] if cname != "C4" else [F["tau"]]
-            for td in E["td_grid_ms"]:
-                for tau in taus:
-                    al = _alerts(cfg, vval, cname, overlap_threshold=float(tau), intrusion_dwell_ms=int(td))
-                    s = M.scores(M.match(lval, al, delta), hours.get("val", 0))
-                    sweep_rows.append({"config": cname, "tau": tau, "Td_ms": td, **{k: s[k] for k in
-                                       ("precision", "recall", "f1", "fa_per_h", "dup_per_tp")}})
-        sw = pd.DataFrame(sweep_rows); sw.to_csv(out / "sweep_val.csv", index=False)
-        for cname, g in sw.groupby("config"):
-            if E.get("select", "f1") == "recall_at_fa":
-                ok = g[g.fa_per_h <= float(E["max_fa_per_h"])]
-                best = (ok if len(ok) else g).sort_values(["recall", "precision"], ascending=False).iloc[0]
-            else:
-                best = g.sort_values(["f1", "recall"], ascending=False).iloc[0]
-            sel[cname] = {"tau": float(best.tau), "Td_ms": int(best.Td_ms)}
-        _pr_figure(sw, sel, out / "fig6_pr.png")
-    res["selected_on_val"] = sel
-
-    # ── Bảng 6 trên test ─────────────────────────────────────────────────
-    vt, lt = vids[vids.split == "test"], lab[lab.split == "test"]
-    ht = hours.get("test", 0)
-    all_ev = set(zip(lt.video, lt.event_id))
-    t6, strata, hits = [], [], {}
-    runs = [("C2_default", "C2", {})] + [(c, c, ({"overlap_threshold": sel[c]["tau"], "intrusion_dwell_ms": sel[c]["Td_ms"]}
-                                                if c in sel else {})) for c in CONFIGS]
-    for label_, cname, ov in runs:
-        al = _alerts(cfg, vt, cname, repo=repo if label_ == "C2_default" else None, **ov)
-        al.to_csv(out_dir(cfg, "alerts") / f"test_{label_}.csv", index=False)
-        m = M.match(lt, al, delta); s = M.scores(m, ht); hits[label_] = m["hit"]
-        ci = M.bootstrap_f1(lt, al, delta, int(E.get("bootstrap", 2000)), seed) if len(lt) else (np.nan, np.nan)
-        t6.append({"config": label_, **{k: s[k] for k in ("TP", "FA", "DUP", "FN", "precision", "recall", "f1",
-                   "precision_strict", "fa_per_h", "dup_per_tp", "rule_latency_p50", "rule_latency_p95")},
-                   "precision_ci": s["precision_ci"], "recall_ci": s["recall_ci"], "f1_ci": ci, "params": ov or "mặc định"})
-        for tang, g in lt.groupby("tang"):
-            mm = M.match(g, al, delta)
-            strata.append({"config": label_, "tang": tang, "n": len(g), "recall": mm["TP"] / len(g) if len(g) else np.nan,
-                           "recall_ci": M.wilson(mm["TP"], len(g))})
-        nt = neg[neg.video.isin(vt.video)]
-        for tang, g in nt.groupby("tang"):
-            per = [int(((al.video == r.video) & (al.t_alert_s >= r.t_start_s) & (al.t_alert_s <= r.t_end_s + delta)).sum())
-                   for r in g.itertuples()]
-            trig = sum(1 for x in per if x > 0)
-            strata.append({"config": label_, "tang": f"{tang} (âm tính)", "n": len(g),
-                           "neg_trigger_rate": trig / len(g) if len(g) else np.nan, "neg_trigger_ci": M.wilson(trig, len(g)),
-                           "alerts": int(sum(per))})
-    T6 = pd.DataFrame(t6); T6.to_csv(out / "table6.csv", index=False)
-    pd.DataFrame(strata).to_csv(out / "table6_strata.csv", index=False)
-    res["table6"] = T6.to_dict(orient="records"); res["strata"] = strata
-
-    # ── McNemar + Holm ────────────────────────────────────────────────────
-    pairs = [("C2", "C3"), ("C2", "C4"), ("C2", "C5"), ("C1", "C2")]
-    mc = {}
-    for a, b in pairs:
-        if a in hits and b in hits:
-            n01, n10, st, pv = M.mcnemar(hits[a], hits[b], all_ev)
-            mc[f"{a} vs {b}"] = {"n01_only_" + b: n01, "n10_only_" + a: n10, "chi2": st, "p": pv}
-    adj = M.holm({k: v["p"] for k, v in mc.items()})
-    for k in mc:
-        mc[k]["p_holm"] = adj[k]
-    pd.DataFrame(mc).T.to_csv(out / "mcnemar.csv"); res["mcnemar"] = mc
-
-    # ── DEFF, cỡ mẫu ─────────────────────────────────────────────────────
-    d = M.icc_deff(lt, hits.get("C2", set())) if len(lt) else {}
-    d["n_needed_e005"] = M.sample_size(0.9, 0.05, deff=d.get("deff", 1) if d.get("deff") == d.get("deff") else 1)
-    d["n_needed_e007"] = M.sample_size(0.9, 0.07, deff=d.get("deff", 1) if d.get("deff") == d.get("deff") else 1)
-    d["n_test_events"] = int(len(lt)); d["hours_test"] = ht
-    res["sample"] = d
-
-    # ── a, b, σ, λ_FA dự báo ─────────────────────────────────────────────
-    fl = []
-    for f in (out_dir(cfg, "flags")).glob("*.csv.gz"):
-        fl.append(pd.read_csv(f))
-    if fl:
-        flags = pd.concat(fl)
-        a, b, n = M.markov_ab(M.outside_sequences(flags, lab, "s_overlap"))
-        K = max(F["N"], math.ceil(F["Td_ms"] / 1000 * F["f"] - 1e-9) + 1)
-        pi0 = (1 - b) / (1 - b + a) if (1 - b + a) else float("nan")
-        lam = 3600 * F["f"] * pi0 * a * b ** (K - 1)
-        res["noise"] = {"a": a, "b": b, "transitions": n, "K": K, "lambda_FA_markov_per_h": lam,
-                        "note": "λ theo (6) mô tả biến thể C3; so với FA/giờ đo được của C3 và C2 ở Bảng 6"}
-        res["id_switch"] = M.id_switch_rate(flags, lab, "s_overlap")
-        q_rows = []
-        for e in lab.itertuples():
-            Fe = flags[(flags.video == e.video) & (flags.t >= e.t_start_s) & (flags.t <= e.t_end_s)]
-            if len(Fe):
-                per_k = Fe.groupby("k").s_overlap.max()
-                q_rows.append(1 - per_k.mean())
-        res["q_miss_per_frame"] = float(np.mean(q_rows)) if q_rows else float("nan")
-
-    # ── chạy thật ────────────────────────────────────────────────────────
-    live_dir = out_dir(cfg, "live")
-    if (live_dir / "frames_summary.csv").exists():
-        fs = pd.read_csv(live_dir / "frames_summary.csv")
-        res["live_frames"] = fs.to_dict(orient="records")
-    if (live_dir / "events_db.csv").exists():
-        ev = pd.read_csv(live_dir / "events_db.csv")
-        res["live_events"] = {"n_events": int(len(ev)),
-                              "evidence_ok_rate": float(ev.evidence_ok.mean()) if len(ev) else float("nan"),
-                              "telegram_photo_ok_rate": float(ev.photo_ok.fillna(False).astype(bool).mean()) if len(ev) else float("nan"),
-                              "telegram_fallback_text": int(ev.photo_fallback.fillna(False).astype(bool).sum()),
-                              "telegram_failed": int((ev.status == "FAILED").sum()),
-                              "t_api_p50_s": float(ev.t_api_s.quantile(.5)), "t_api_p95_s": float(ev.t_api_s.quantile(.95)),
-                              "t_notify_p50_s": float(ev.t_notify_s.quantile(.5)), "t_notify_p95_s": float(ev.t_notify_s.quantile(.95)),
-                              "top_errors": ev.error.dropna().value_counts().head(5).to_dict() if "error" in ev else {}}
-    if (live_dir / "latency.csv").exists():
-        lt_ = pd.read_csv(live_dir / "latency.csv")
-        tp = lt_[lt_.kind == "TP"]
-        res["live_latency"] = {"n_tp": int(len(tp)),
-                               "L_detect_p50_s": float(tp.L_detect_s.quantile(.5)), "L_detect_p95_s": float(tp.L_detect_s.quantile(.95)),
-                               "L_core_p50_s": float(tp.L_core_s.quantile(.5)), "L_core_p95_s": float(tp.L_core_s.quantile(.95)),
-                               "e2e_p50_s": float((tp.L_core_s + tp.t_notify_s).quantile(.5)),
-                               "e2e_p95_s": float((tp.L_core_s + tp.t_notify_s).quantile(.95))}
-
-    # ── Bảng 7 ───────────────────────────────────────────────────────────
-    sc = cfg["live"].get("scale_csv")
-    if sc and p(cfg, sc).exists():
-        res["table7"] = _table7(cfg, pd.read_csv(p(cfg, sc)), out)
-
-    # ── gợi ý tham số cho vfr.py ─────────────────────────────────────────
-    if res.get("live_frames"):
-        lf = pd.DataFrame(res["live_frames"])
-        res["vfr_params"] = {"DROP_LIST_add": round(float(lf.drop_rate.mean()), 3),
-                             "JIT_s": round(float(lf.jitter_ms.mean()) / 1000, 4),
-                             "Q": round(res.get("q_miss_per_frame", float("nan")), 3),
-                             "bursty_any_camera": bool(lf.bursty.any())}
-
-    json.dump(res, open(out / "results.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=str)
-    (out / "results.md").write_text(_markdown(res), encoding="utf-8")
-    print(f"[report] xong → {out}/results.md")
-    return res
-
-
-def _table7(cfg, sc: pd.DataFrame, out: Path) -> list:
-    """scale.csv: tag,cameras,start_epoch,end_epoch (một dòng cho mỗi lần chạy ở một mức số camera)."""
-    from .live import summarize_hook
-    rows = []
-    for r in sc.itertuples():
-        hs = summarize_hook(cfg, r.start_epoch, r.end_epoch, tag=str(r.tag))
-        mon = out_dir(cfg, "monitor") / f"{r.tag}.csv"
-        mm = pd.read_csv(mon) if mon.exists() else pd.DataFrame()
-        rows.append({"tag": r.tag, "cameras": int(r.cameras),
-                     "f_eff_per_camera": float(hs.f_eff.mean()) if len(hs) else float("nan"),
-                     "drop_rate": float(hs.drop_rate.mean()) if len(hs) else float("nan"),
-                     "t_inf_p95_ms": float(hs.t_inf_p95_ms.max()) if len(hs) else float("nan"),
-                     "gpu_util_mean": float(mm.gpu_util_pct.mean()) if len(mm) else float("nan"),
-                     "cpu_mean": float(mm.cpu_pct.mean()) if len(mm) else float("nan"),
-                     "ram_max_gb": float(mm.ram_used_gb.max()) if len(mm) else float("nan")})
-    T7 = pd.DataFrame(rows).drop(columns=["tag"]).groupby("cameras").agg(["mean", "std"])
-    T7.to_csv(out / "table7.csv")
-    return pd.DataFrame(rows).to_dict(orient="records")
-
-
-def _pr_figure(sw: pd.DataFrame, sel: dict, path: Path) -> None:
+def tune(cfg):
+    validate(cfg)
+    table=videos(cfg); validation=table[table.split=="val"]
+    for row in validation.to_dict('records'):verify_cache(cfg,row)
+    lab=labels(cfg); lab=lab[lab.split=="val"]
+    if validation.empty or lab.empty:raise ValueError("Tuning requires a labeled validation split; never substitute test")
+    hours=duration(cfg,validation); sweep=[]; selected={}
+    for variant in ("C2","C3","C4","C5"):
+        for tau in (cfg["eval"]["tau_grid"] if variant!="C4" else [cfg["fsm"]["tau"]]):
+            for td in cfg["eval"]["td_grid_ms"]:
+                al=_alerts(cfg,validation,variant,overlap_threshold=float(tau),intrusion_dwell_ms=int(td))
+                score=M.scores(M.match(lab,al,float(cfg["eval"]["delta_s"])),hours)
+                sweep.append({"config":variant,"tau":float(tau),"Td_ms":int(td),**{k:score[k] for k in ("precision","recall","f1","fa_per_h")}})
+        candidates=[s for s in sweep if s["config"]==variant]
+        if cfg["eval"].get("select")=="recall_at_fa":
+            candidates=[s for s in candidates if s["fa_per_h"]<=cfg["eval"]["max_fa_per_h"]]
+            if not candidates:raise ValueError("No validation candidate satisfies false-alert ceiling")
+        primary='recall' if cfg['eval'].get('select')=='recall_at_fa' else 'f1'
+        best=max(candidates,key=lambda s:(s[primary] if math.isfinite(s[primary]) else -1,s['precision'] if math.isfinite(s['precision']) else -1))
+        selected[variant]={"overlap_threshold":best["tau"],"intrusion_dwell_ms":best["Td_ms"]}
+    out=out_dir(cfg,"report")
+    pd.DataFrame(sweep).to_csv(out/"validation_sweep.csv",index=False)
+    freeze={"selected":selected,"validation_cache_hashes":{v:sha256(det_path(cfg,v)) for v in validation.video},
+            "validation_labels":lab.to_dict("records"),"grid":{"tau":cfg["eval"]["tau_grid"],"dwell":cfg["eval"]["td_grid_ms"]},
+            "selection_contract":{'eval':cfg['eval'],'fsm':cfg['fsm']},
+            "manifest_id":write_manifest(cfg,"tune")["manifest_id"]}
+    (out/"selection.json").write_text(json.dumps(_clean(freeze),indent=2),encoding="utf-8")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(6, 4))
-    for c, mk in (("C2", "o"), ("C3", "s"), ("C5", "^")):
-        g = sw[(sw.config == c)]
-        if c in sel:
-            g = g[g.Td_ms == sel[c]["Td_ms"]]
-        g = g.sort_values("tau")
-        if len(g):
-            ax.plot(g.recall, g.precision, marker=mk, label=f"{c} (T_d={int(g.Td_ms.iloc[0])} ms)")
-            for _, r in g.iterrows():
-                ax.annotate(f"{r.tau:g}", (r.recall, r.precision), fontsize=7, xytext=(3, 3), textcoords="offset points")
-    g4 = sw[sw.config == "C4"]
-    if len(g4):
-        ax.scatter(g4.recall, g4.precision, marker="x", color="k", label="C4 (điểm chân)")
-    ax.set_xlabel("Recall"); ax.set_ylabel("Precision"); ax.grid(alpha=.3); ax.legend(fontsize=8)
-    ax.set_title("Precision – recall theo τ (tập validation)", fontsize=10)
-    fig.tight_layout(); fig.savefig(path, dpi=220); plt.close(fig)
+    fig,ax=plt.subplots(figsize=(7,4))
+    data=pd.DataFrame(sweep)
+    for variant,g in data.groupby("config"):
+        td=selected[variant]["intrusion_dwell_ms"];g=g[g.Td_ms==td].sort_values("tau")
+        ax.plot(g.recall,g.precision,marker="o",label=variant)
+    ax.set(xlabel="Recall (validation only)",ylabel="Precision excluding DUP",title="SYNTHETIC / NOT FOR PUBLICATION" if cfg["project"]["data_kind"]=="SYNTHETIC" else "Validation research-rule sweep")
+    ax.legend();fig.tight_layout();fig.savefig(out/"fig2_validation_pr.png",dpi=180);plt.close(fig)
+    return freeze
 
 
-def _markdown(r: dict) -> str:
-    L = ["# Kết quả thực nghiệm – điền vào bản thảo 03d", "",
-         "Số thập phân dùng dấu phẩy. '—' = chưa có dữ liệu cho mục này.", ""]
-    c = r["config"]; d = r.get("data", {})
-    L += ["## 5.2 – Cấu hình khi đo", f"τ = {_fmt(c['tau'],2)}, N = {c['N']}, T_d = {c['Td_ms']/1000:g} s, "
-          f"T_c = {c['Tc_ms']/1000:g} s, M = {c['M']}, f = {_fmt(float(c['f']),1)} khung/giây; δ = {r['delta_s']:g} s", ""]
-    L += ["## 7.1 – Dữ liệu", f"- Vị trí camera: {d.get('cameras')}; phiên quay: {d.get('sessions')}; video: {d.get('videos')}",
-          f"- Giờ video: {_fmt(d.get('hours_total'),2)} (theo tập: {', '.join(f'{k} {_fmt(v,2)}' for k, v in d.get('hours_by_split', {}).items())})",
-          f"- Sự kiện theo tập: {d.get('events_by_split')}; theo tầng (test): {d.get('events_by_stratum_test')}",
-          f"- Số phiên theo tập (tỷ lệ chia): {d.get('split_ratio_by_sessions')}",
-          "- Hệ số κ: chạy `python -m mai_bench kappa -c config.yaml --a A --b B`", ""]
-    s = r.get("sample", {})
-    L += ["## 7.5 – Cỡ mẫu", f"- Sự kiện test: {s.get('n_test_events')}; giờ video test: {_fmt(s.get('hours_test'),2)}",
-          f"- m = {_fmt(s.get('m'),2)}, ρ = {_fmt(s.get('rho'),3)}, DEFF = {_fmt(s.get('deff'),2)}",
-          f"- Cỡ mẫu cần (recall 0,9): e = 0,05 → {s.get('n_needed_e005')} sự kiện; e = 0,07 → {s.get('n_needed_e007')} sự kiện", ""]
-    L += ["## 7.6 – Tham số chọn trên validation", *[f"- {k}: τ = {_fmt(v['tau'],2)}, T_d = {v['Td_ms']} ms" for k, v in r.get("selected_on_val", {}).items()], ""]
-    L += ["## Bảng 6 – Kết quả cấp sự kiện (test)", "",
-          "| Cấu hình | Precision [KTC 95%] | Recall [KTC 95%] | F1 [KTC 95%] | FA/giờ | DUP/TP | Trễ quy tắc p50/p95 (s) |",
-          "|---|---|---|---|---|---|---|"]
-    for t in r.get("table6", []):
-        L.append(f"| {t['config']} | {_fmt(t['precision'])} {_fmt(t['precision_ci'])} | {_fmt(t['recall'])} {_fmt(t['recall_ci'])} | "
-                 f"{_fmt(t['f1'])} {_fmt(t['f1_ci'])} | {_fmt(t['fa_per_h'],2)} | {_fmt(t['dup_per_tp'],2)} | "
-                 f"{_fmt(t['rule_latency_p50'],2)} / {_fmt(t['rule_latency_p95'],2)} |")
-    L += ["", "Cột L_core của Bảng 6 trong bài = trễ quy tắc + t_inf + t_api (đo khi chạy thật, xem mục độ trễ bên dưới).",
-          "C2_default = cấu hình đang triển khai; C2–C5 = tham số chọn trên validation.", ""]
-    L += ["## Mục 8 – Kết quả theo tầng", "", "| Cấu hình | Tầng | n | Recall [KTC] (xâm nhập) / tỷ lệ đoạn âm tính bị báo động [KTC] |", "|---|---|---|---|"]
-    for t in r.get("strata", []):
-        val = (f"{_fmt(t.get('recall'))} {_fmt(t.get('recall_ci'))}" if "recall" in t else
-               f"tỷ lệ đoạn bị báo động = {_fmt(t.get('neg_trigger_rate'))} {_fmt(t.get('neg_trigger_ci'))} ({t.get('alerts')} cảnh báo)")
-        L.append(f"| {t['config']} | {t['tang']} | {t['n']} | {val} |")
-    L += ["", "## Mục 8 – McNemar (hiệu chỉnh Holm)"]
-    for k, v in r.get("mcnemar", {}).items():
-        L.append(f"- {k}: χ² = {_fmt(v['chi2'],3)}, p = {_fmt(v['p'],4)}, p_Holm = {_fmt(v['p_holm'],4)}")
-    rp = r.get("replay", {}); le = r.get("live_events", {}); ll = r.get("live_latency", {})
-    L += ["", "## Tính chất 2 / 6.4 – Độ trễ",
-          f"- t_inf (replay): p50 = {_fmt(rp.get('t_inf_p50_ms'),1)} ms, p95 = {_fmt(rp.get('t_inf_p95_ms'),1)} ms",
-          f"- t_api (chạy thật): p50 = {_fmt(le.get('t_api_p50_s'),3)} s, p95 = {_fmt(le.get('t_api_p95_s'),3)} s",
-          f"- t_notify (Telegram): p50 = {_fmt(le.get('t_notify_p50_s'),2)} s, p95 = {_fmt(le.get('t_notify_p95_s'),2)} s",
-          f"- L_core (chạy thật, {ll.get('n_tp','—')} sự kiện): p50 = {_fmt(ll.get('L_core_p50_s'),2)} s, p95 = {_fmt(ll.get('L_core_p95_s'),2)} s",
-          f"- Đầu – cuối (L_core + t_notify): p50 = {_fmt(ll.get('e2e_p50_s'),2)} s, p95 = {_fmt(ll.get('e2e_p95_s'),2)} s", ""]
-    L += ["## Mục 8 – Ảnh bằng chứng và Telegram",
-          f"- Sự kiện: {le.get('n_events','—')}; có ảnh bằng chứng truy xuất được: {_fmt(le.get('evidence_ok_rate'),3)}",
-          f"- Telegram nhận ảnh: {_fmt(le.get('telegram_photo_ok_rate'),3)}; rơi về văn bản: {le.get('telegram_fallback_text','—')}; thất bại: {le.get('telegram_failed','—')}",
-          f"- Lỗi thường gặp: {le.get('top_errors','—')}", ""]
-    n = r.get("noise", {}); i = r.get("id_switch", {})
-    L += ["## 6.5 / 9.2 – Nhiễu và đổi định danh",
-          f"- a = {_fmt(n.get('a'),4)}, b = {_fmt(n.get('b'),4)} ({n.get('transitions','—')} chuyển trạng thái); K = {n.get('K','—')}",
-          f"- λ_FA dự báo theo (6): {_fmt(n.get('lambda_FA_markov_per_h'),3)} lần/giờ (so với FA/giờ của C3 ở Bảng 6)",
-          f"- σ = {_fmt(i.get('sigma'),5)} lần/khung ({i.get('switches','—')} lần đổi / {i.get('frames','—')} khung, {i.get('events','—')} sự kiện 1 người)",
-          f"- q (bỏ sót mỗi khung trong sự kiện): {_fmt(r.get('q_miss_per_frame'),3)}", ""]
-    if r.get("live_frames"):
-        L += ["## 4.1 / 6.7 – Tốc độ khung khi chạy thật", "", "| Camera | f' | Rơi khung | Dao động (ms) | burst (độc lập ≈) | t_inf p95 (ms) |", "|---|---|---|---|---|---|"]
-        for t in r["live_frames"]:
-            L.append(f"| {t['camera_id']} | {_fmt(t.get('f_eff'),2)} | {_fmt(t.get('drop_rate'),3)} | {_fmt(t.get('jitter_ms'),1)} | "
-                     f"{_fmt(t.get('burst'),2)} ({_fmt(t.get('burst_if_independent'),2)}) | {_fmt(t.get('t_inf_p95_ms'),1)} |")
-        v = r.get("vfr_params", {})
-        L += ["", f"Tham số cho vfr.py: thêm d = {v.get('DROP_LIST_add')} vào DROP_LIST; JIT = {v.get('JIT_s')}; Q = {v.get('Q')}; "
-              f"rơi khung theo chuỗi: {'CÓ – xem notes.md 3.4' if v.get('bursty_any_camera') else 'không'}", ""]
-    if r.get("table7"):
-        L += ["## Bảng 7 – Khả năng mở rộng", "", "| Mức | Camera | f'/camera | Rơi khung | GPU % | CPU % | RAM max (GB) | t_inf p95 (ms) |",
-              "|---|---|---|---|---|---|---|---|"]
-        for t in r["table7"]:
-            L.append(f"| {t['tag']} | {t['cameras']} | {_fmt(t['f_eff_per_camera'],2)} | {_fmt(t['drop_rate'],3)} | {_fmt(t['gpu_util_mean'],1)} | "
-                     f"{_fmt(t['cpu_mean'],1)} | {_fmt(t['ram_max_gb'],2)} | {_fmt(t['t_inf_p95_ms'],1)} |")
-        L += ["", "Cột L_core p95 của Bảng 7: chỉ có khi các lần chạy mở rộng cũng được ghi hình và gán nhãn (latency.csv).", ""]
-    return "\n".join(L) + "\n"
+def hypotheses(policy):
+    high=policy.get("fastEntry",False) or policy.get("sensitivityProfile")=="HIGH"
+    return [
+        {"hypothesis":"H1","scope":"4b fixed-cadence uninterrupted identity, no fast-entry or motion gate","deployed_applicability":"NOT APPLICABLE" if high else "CONDITIONAL: verify assumptions","status":"NOT MEASURED"},
+        {"hypothesis":"H2","scope":"Historical C2 vs C3; complete negative flags and independently estimated two-state Markov noise","deployed_applicability":"NOT APPLICABLE: dev already resets entering dwell","status":"NOT MEASURED"},
+        {"hypothesis":"H3","scope":"Independent identity fragmentation without short-gap recovery; identity ground truth required","deployed_applicability":"NOT APPLICABLE: dev performs continuity recovery","status":"NOT MEASURED"},
+        {"hypothesis":"H4","scope":"Common detector/physical ROI ground truth; historical bbox/foot/hybrid C2/C4/C5","deployed_applicability":"HISTORICAL COMPARISON ONLY; pose/rider footprints differ","status":"NOT MEASURED"},
+        {"hypothesis":"H5","scope":"Measured acquisition cadence, independent missing-frame assumptions checked against burst logs","deployed_applicability":"CONDITIONAL; replay real cadence, do not assume IID drops","status":"NOT MEASURED"}]
+
+
+def run(cfg,repo=None):
+    validation=validate(cfg)
+    out=out_dir(cfg,"report"); table=videos(cfg); lab=labels(cfg)
+    for row in table.to_dict('records'):verify_cache(cfg,row)
+    provenance=write_manifest(cfg,"report")
+    from .production import baseline_label
+    deployed_name=baseline_label(cfg,table.to_dict('records'))
+    kind=cfg["project"]["data_kind"]
+    scientific=kind in {"SYNTHETIC","EMPIRICAL"} and not table.empty
+    dataset=table.groupby("split").agg(videos=("video","count"),sessions=("phien","nunique"),cameras=("camera_id","nunique")).reset_index()
+    dataset["ground_truth_status"]="NOT ANNOTATED" if kind=="UNLABELLED" else "SYNTHETIC" if kind=="SYNTHETIC" else "ADJUDICATED"
+    details=[]
+    for row in table.to_dict('records'):
+        cache=det_path(cfg,row['video'])
+        meta=next(read_jsonl_gz(cache))['meta'] if cache.is_file() else {}
+        details.append({'video':row['video'],'session':row['phien'],'split':row['split'],'camera_id':row['camera_id'],
+                        'source_fps':meta.get('fps_src'),'target_processing_fps':meta.get('f'),
+                        'width':meta.get('w'),'height':meta.get('h'),'evaluated_seconds':meta.get('duration_s'),
+                        'policy':meta.get('effective_config',{}).get('profile'),
+                        'cadence_mode':meta.get('mode'),'annotations':kind,
+                        'gt_events':int((lab.video==row['video']).sum()) if kind!='UNLABELLED' else None})
+    pd.DataFrame(details).to_csv(out/"table3_dataset.csv",index=False)
+    event_rows=[]; strata=[]; stats=[]; missing=[]
+    if scientific:
+        test=table[table.split=="test"]; target=lab[lab.split=="test"]
+        if test.empty:raise ValueError("No held-out test split")
+        selection={}
+        if cfg["eval"].get("tune",False):
+            frozen=json.loads((out/"selection.json").read_text())
+            if frozen.get('selection_contract')!={'eval':cfg['eval'],'fsm':cfg['fsm']}:
+                raise ValueError('Tuning parameters changed after freeze; retune explicitly')
+            val=table[table.split=="val"]
+            if frozen["validation_cache_hashes"]!={v:sha256(det_path(cfg,v)) for v in val.video} or frozen["validation_labels"]!=_clean(lab[lab.split=="val"].to_dict("records")):
+                raise ValueError("Validation data changed after freeze; retune explicitly")
+            selection=frozen["selected"]
+        hours=duration(cfg,test); hits={}; all_ids=set(zip(target.video,target.event_id))
+        for row in test.to_dict('records'):
+            meta=next(read_jsonl_gz(det_path(cfg,row['video'])))['meta']
+            if (target[target.video==row['video']].t_end_s>meta['duration_s']).any():
+                raise ValueError('Ground truth exceeds evaluated replay exposure')
+        for variant in ["DEV_DECLARED",*CONFIGS]:
+            alerts=_alerts(cfg,test,variant,**selection.get(variant,{}))
+            matched=M.match(target,alerts,float(cfg["eval"]["delta_s"]))
+            hits[variant]=matched["hit"]
+            score=M.scores(matched,hours)
+            score["f1_ci"]=M.bootstrap_f1(target,alerts,float(cfg["eval"]["delta_s"]),cfg["eval"]["bootstrap"],cfg["eval"]["seed"],test[["video","phien"]])
+            event_rows.append({"policy":deployed_name if variant=="DEV_DECLARED" else variant,"category":"DEPLOYED_DECLARED" if variant=="DEV_DECLARED" else "HISTORICAL_4B",**score,"status":"MEASURED"})
+            event_rows[-1].pop("hit",None)
+            alerts.to_csv(out_dir(cfg,"alerts")/f"test_{variant}.csv",index=False)
+            for name,group in target.groupby("tang"):
+                count=sum((v,e) in matched["hit"] for v,e in zip(group.video,group.event_id))
+                strata.append({"policy":variant,"stratum":name,"n":len(group),"recall":count/len(group),"recall_ci":M.wilson(count,len(group))})
+            negative=negatives(cfg)
+            negative=negative[negative.video.isin(test.video)]
+            for name,group in negative.groupby('tang'):
+                counts=[int(((alerts.video==r.video)&(alerts.t_alert_s>=r.t_start_s)&(alerts.t_alert_s<=r.t_end_s)).sum()) for r in group.itertuples()]
+                exposure=float((group.t_end_s-group.t_start_s).sum())/3600
+                strata.append({'policy':variant,'stratum':name+' (negative)','n':len(group),
+                               'trigger_rate':sum(n>0 for n in counts)/len(group),'alerts_per_hour':sum(counts)/exposure if exposure else None})
+        for a,b in [("C2","C3"),("C2","C4"),("C2","C5"),("C1","C2")]:
+            n01,n10,stat,pval=M.mcnemar(hits[a],hits[b],all_ids)
+            stats.append({"pair":f"{a}:{b}","n01":n01,"n10":n10,"statistic":stat,"p":pval})
+        adjusted=M.holm({r["pair"]:r["p"] for r in stats})
+        for r in stats:r["p_holm"]=adjusted[r["pair"]]
+    else:
+        missing.append("Adjudicated complete ground-truth labels and held-out test sessions")
+        event_rows=[{"status":"NOT MEASURED","reason":missing[-1]}]
+        strata=[{"status":"NOT MEASURED","reason":"No verified stratified annotations"}]
+    pd.DataFrame(event_rows).to_csv(out/"table4_event_results.csv",index=False)
+    pd.DataFrame(strata).to_csv(out/"table5_stratified.csv",index=False)
+    pd.DataFrame(stats).to_csv(out/"mcnemar_holm.csv",index=False)
+    hypothesis=hypotheses(cfg["production"]["policy"])
+    pd.DataFrame(hypothesis).to_csv(out/"table6_hypotheses.csv",index=False)
+    live=out_dir(cfg,"live")
+    operational=[]
+    if (live/"delivery_summary.json").exists():
+        d=json.loads((live/"delivery_summary.json").read_text())
+        operational=[{"metric":k,"value":v,"status":d["status"]} for k,v in d.items() if isinstance(v,(int,float)) or v is None]
+    if not operational:operational=[{"metric":"Telegram/evidence/live latency","value":None,"status":"NOT MEASURED"}]
+    if (live/'latency.csv').is_file() and (live/'latency.csv').stat().st_size>1:
+        lat=pd.read_csv(live/'latency.csv')
+        for metric in ('rule_confirmation_latency_s','L_core_s','L_telegram_s','L_e2e_s'):
+            values=lat[metric].dropna() if metric in lat else pd.Series(dtype=float)
+            operational.append({'metric':metric,'p50':float(values.quantile(.5)) if len(values) else None,
+                                'p95':float(values.quantile(.95)) if len(values) else None,
+                                'denominator':len(values),'gt_time_reference':cfg.get('live',{}).get('gt_time_reference','decoded_frame_arrival'),
+                                'status':'MEASURED' if len(values) else 'NOT MEASURED'})
+    if (live/'evidence_db.csv').is_file():
+        evidence_rows=pd.read_csv(live/'evidence_db.csv')
+        for metric in ('file_exists','readable','image_decodable'):
+            values=evidence_rows[metric].dropna() if metric in evidence_rows else pd.Series(dtype=float)
+            operational.append({'metric':metric,'value':float(values.astype(bool).mean()) if len(values) else None,
+                                'denominator':len(values),'status':'MEASURED' if len(values) else 'NOT MEASURED'})
+    pd.DataFrame(operational).to_csv(out/"table7_operational.csv",index=False)
+    scale=_scalability(cfg)
+    pd.DataFrame(scale).to_csv(out/"table8_scalability.csv",index=False)
+    missing+=['Independent field evidence for H1-H5','Synchronized live GT and clock offset measurements','Required replicated camera scalability trials','Human privacy review of Figure 3']
+    (out/"missing-evidence.md").write_text("# Missing evidence\n\n"+'\n'.join('- '+m for m in missing)+'\n',encoding="utf-8")
+    evidence=[]
+    for number,file in [(3,"table3_dataset.csv"),(4,"table4_event_results.csv"),(5,"table5_stratified.csv"),(6,"table6_hypotheses.csv"),(7,"table7_operational.csv"),(8,"table8_scalability.csv")]:
+        for record in pd.read_csv(out/file).to_dict("records"):
+            for metric,value in record.items():
+                evidence.append({"manuscript_location":f"4a Table {number}","metric_name":metric,"value":_clean(value),"result_file":file,
+                    "result_sha256":sha256(out/file),"source_dataset":[d["sha256"] for d in provenance["datasets"]],
+                    "run_id":provenance["run_id"],"code_commit":provenance["repo_sha"],"manifest_id":provenance["manifest_id"],
+                    "calculation_method":"mai_bench.report 0.2.0; Wilson / cluster bootstrap / Hungarian matching as applicable"})
+    for number,file,status in [(2,'fig2_validation_pr.png','VALIDATION ONLY'),(3,None,'NOT MEASURED: manual privacy review required')]:
+        evidence.append({'manuscript_location':f'4a Figure {number}','metric_name':'validation precision-recall' if number==2 else 'privacy-reviewed field example',
+                         'result_file':file if file and (out/file).is_file() else None,
+                         'result_sha256':sha256(out/file) if file and (out/file).is_file() else None,
+                         'source_dataset':[d['sha256'] for d in provenance['datasets']],
+                         'run_id':provenance['run_id'],'code_commit':provenance['repo_sha'],'manifest_id':provenance['manifest_id'],
+                         'calculation_method':'validation-only frozen grid' if number==2 else 'human privacy review required','status':status})
+    (out/"evidence-map.json").write_text(json.dumps(_clean(evidence),indent=2),encoding="utf-8")
+    result={"provenance":provenance,"validation":validation,"event_results":event_rows,"hypotheses":hypothesis,"missing_evidence":missing,
+            "publication_status":"SYNTHETIC / NOT FOR PUBLICATION" if kind=="SYNTHETIC" else "INCOMPLETE / NOT SUBMISSION READY"}
+    (out/"results.json").write_text(json.dumps(_clean(result),indent=2,allow_nan=False),encoding="utf-8")
+    (out/"results.md").write_text(f"# Manuscript 4a evidence\n\n**{result['publication_status']}**\n\nRepository: {provenance['repo_sha']}\n\nTables 3–8 and Figures 2–3 are mapped in evidence-map.json. Missing evidence is listed in missing-evidence.md. DEV_DECLARED is a recorded experimental dev policy; it is not an observed live deployment. Historical C0–C5 describe manuscript 4b only. No values have been inserted into either original manuscript.\n",encoding="utf-8")
+    print(f"[report] {out}; {result['publication_status']}")
+    return result
+
+
+def _scalability(cfg):
+    from .common import p
+    from .live import summarize_hook
+    file=cfg.get('live',{}).get('scale_csv')
+    if not file or not p(cfg,file).is_file():
+        return [{'status':'NOT MEASURED','reason':'Five ten-minute trials per camera count required'}]
+    trials=[]
+    for row in pd.read_csv(p(cfg,file)).to_dict('records'):
+        logs=summarize_hook(cfg,row['start_epoch'],row['end_epoch'],str(row['tag']))
+        monitor=out_dir(cfg,'monitor')/(str(row['tag'])+'.csv')
+        resource=pd.read_csv(monitor) if monitor.is_file() else pd.DataFrame()
+        if not resource.empty:
+            resource=resource[(resource.t_epoch>=row['start_epoch'])&(resource.t_epoch<=row['end_epoch'])]
+        valid=(row['end_epoch']-row['start_epoch']>=600 and len(logs)==int(row['cameras'])
+               and (logs.get('dropped_log_records',pd.Series([1]))==0).all()
+               and (logs.get('log_health_status',pd.Series(['MISSING']))=='COMPLETE').all()
+               and (logs.get('duration_s',pd.Series([0]))>=599).all()
+               and (logs.get('clock_basis',pd.Series(['MISSING']))=='MONOTONIC').all())
+        trials.append({'tag':row['tag'],'cameras':int(row['cameras']),'valid':bool(valid),
+                       'fps':float(logs.f_eff.mean()) if not logs.empty else None,
+                       'task_p95_ms':float(logs.t_inf_p95_ms.max()) if not logs.empty else None,
+                       'cpu_pct':float(resource.cpu_pct.mean()) if 'cpu_pct' in resource else None,
+                       'gpu_pct':float(resource.gpu_util_pct.mean()) if 'gpu_util_pct' in resource else None})
+    output=[]
+    for n,g in pd.DataFrame(trials).groupby('cameras'):
+        good=g[g.valid]
+        output.append({'cameras':int(n),'valid_trials':len(good),'status':'MEASURED' if len(good)>=5 else 'INSUFFICIENT_REPLICATION',
+                       'fps_mean':float(good.fps.mean()) if len(good)>=5 else None,
+                       'fps_std':float(good.fps.std()) if len(good)>=5 else None,
+                       'task_p95_mean_ms':float(good.task_p95_ms.mean()) if len(good)>=5 else None})
+        for metric in ('task_p95_ms','cpu_pct','gpu_pct'):
+            measured=good[metric].dropna()
+            output[-1][metric+'_mean']=float(measured.mean()) if len(measured)>=5 else None
+            output[-1][metric+'_std']=float(measured.std()) if len(measured)>=5 else None
+            output[-1][metric+'_trials']=len(measured)
+    return output

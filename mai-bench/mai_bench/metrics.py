@@ -15,7 +15,13 @@ def match(lab: pd.DataFrame, al: pd.DataFrame, delta: float) -> dict:
     """Ghép một – một (Hungarian). lab: video,event_id,t_start_s,t_end_s ; al: video,t_alert_s.
     Trả về TP, FA, DUP, FN, tập sự kiện phát hiện được, độ trễ quy tắc (t_alert - t_start) của các TP,
     và nhãn từng cảnh báo (TP/DUP/FA)."""
+    if delta < 0 or not np.isfinite(delta):raise ValueError("Matching tolerance must be finite and nonnegative")
+    if lab.duplicated(["video","event_id"]).any():raise ValueError("Duplicate ground-truth episode identifiers")
+    if "alert_id" in al and al.alert_id.duplicated().any():raise ValueError("Duplicate alert records")
+    if not np.isfinite(lab[["t_start_s","t_end_s"]].to_numpy(dtype=float)).all() or not np.isfinite(al.t_alert_s.to_numpy(dtype=float)).all():
+        raise ValueError("Non-finite event timestamps")
     TP = FA = DUP = 0
+    matches=[]
     hit, lat, alert_kind = set(), [], []
     for v in sorted(set(lab.video) | set(al.video)):
         L = lab[lab.video == v].reset_index(drop=True)
@@ -24,16 +30,19 @@ def match(lab: pd.DataFrame, al: pd.DataFrame, delta: float) -> dict:
             continue
         if len(L) == 0:
             FA += len(A); alert_kind += [(v, t, "FA") for t in A.t_alert_s]; continue
-        C = np.full((len(A), len(L)), 1e6)
+        penalty=(len(A)+len(L)+1)*(max(1.,float((L.t_end_s-L.t_start_s).max())+delta)+1)
+        C = np.full((len(A), len(L)), penalty)
         ta = A.t_alert_s.to_numpy(); ts = L.t_start_s.to_numpy(); te = L.t_end_s.to_numpy()
         ok = (ta[:, None] >= ts[None, :]) & (ta[:, None] <= te[None, :] + delta)
         C[ok] = (ta[:, None] - ts[None, :])[ok]
         r, c = linear_sum_assignment(C)
         matched = set()
         for i, j in zip(r, c):
-            if C[i, j] < 1e6:
+            if ok[i,j]:
                 TP += 1; matched.add(i); hit.add((v, L.event_id[j])); lat.append(ta[i] - ts[j])
                 alert_kind.append((v, ta[i], "TP"))
+                matches.append({"video":v,"alert_index":A.index[i],"alert_id":A.iloc[i].get("alert_id",al[al.video==v].index[i]),
+                                "event_id":L.event_id[j],"t_alert_s":float(ta[i]),"t_enter_s":float(ts[j])})
         for i in range(len(A)):
             if i in matched:
                 continue
@@ -42,7 +51,7 @@ def match(lab: pd.DataFrame, al: pd.DataFrame, delta: float) -> dict:
             else:
                 FA += 1; alert_kind.append((v, ta[i], "FA"))
     FN = len(lab) - TP
-    return {"TP": TP, "FA": FA, "DUP": DUP, "FN": FN, "hit": hit, "lat": lat, "kinds": alert_kind}
+    return {"TP": TP, "FA": FA, "DUP": DUP, "FN": FN, "hit": hit, "lat": lat, "kinds": alert_kind,"matches":matches}
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> Tuple[float, float]:
@@ -59,20 +68,24 @@ def scores(m: dict, hours: float) -> dict:
     TP, FA, DUP, FN = m["TP"], m["FA"], m["DUP"], m["FN"]
     P = TP / (TP + FA) if TP + FA else float("nan")
     R = TP / (TP + FN) if TP + FN else float("nan")
-    F1 = 2 * P * R / (P + R) if P and R and P + R else float("nan")
-    lat = np.array(m["lat"]) if m["lat"] else np.array([np.nan])
+    F1 = 2*TP/(2*TP+FA+FN) if 2*TP+FA+FN else float("nan")
+    lat = np.array(m["lat"])
     return {"TP": TP, "FA": FA, "DUP": DUP, "FN": FN, "precision": P, "recall": R, "f1": F1,
             "precision_ci": wilson(TP, TP + FA), "recall_ci": wilson(TP, TP + FN),
             "precision_strict": TP / (TP + FA + DUP) if TP + FA + DUP else float("nan"),
             "fa_per_h": FA / hours if hours else float("nan"), "dup_per_tp": DUP / TP if TP else float("nan"),
-            "rule_latency_p50": float(np.nanpercentile(lat, 50)), "rule_latency_p95": float(np.nanpercentile(lat, 95))}
+            "dup_per_intrusion":DUP/(TP+FN) if TP+FN else float('nan'),
+            "rule_latency_p50": float(np.percentile(lat, 50)) if lat.size else float("nan"),
+            "rule_latency_p95": float(np.percentile(lat, 95)) if lat.size else float("nan")}
 
 
-def bootstrap_f1(lab: pd.DataFrame, al: pd.DataFrame, delta: float, n_boot: int, seed: int) -> Tuple[float, float]:
+def bootstrap_f1(lab: pd.DataFrame, al: pd.DataFrame, delta: float, n_boot: int, seed: int, video_sessions=None) -> Tuple[float, float]:
     """Bootstrap theo cụm (phiên quay): lấy mẫu có hoàn lại các phiên."""
     rng = np.random.default_rng(seed)
-    sess = lab.phien.unique()
-    v_of = lab.groupby("phien").video.unique().to_dict()
+    mapping=video_sessions if video_sessions is not None else lab[["video","phien"]].drop_duplicates()
+    sess = mapping.phien.unique()
+    v_of = mapping.groupby("phien").video.unique().to_dict()
+    if len(sess)<2 or n_boot<1:return (float("nan"),float("nan"))
     al_by_v = {v: g for v, g in al.groupby("video")}
     vals = []
     for _ in range(n_boot):
@@ -83,19 +96,21 @@ def bootstrap_f1(lab: pd.DataFrame, al: pd.DataFrame, delta: float, n_boot: int,
                 tag = f"{v}#{n}"
                 Ls.append(lab[lab.video == v].assign(video=tag))
                 if v in al_by_v:
-                    As.append(al_by_v[v].assign(video=tag))
+                    sample=al_by_v[v].assign(video=tag)
+                    if 'alert_id' in sample:sample['alert_id']=sample.alert_id.astype(str)+f'#{n}'
+                    As.append(sample)
         L = pd.concat(Ls); A = pd.concat(As) if As else al.iloc[:0]
         m = match(L, A, delta)
-        P = m["TP"] / (m["TP"] + m["FA"]) if m["TP"] + m["FA"] else 0
-        R = m["TP"] / (m["TP"] + m["FN"]) if m["TP"] + m["FN"] else 0
-        vals.append(2 * P * R / (P + R) if P + R else 0)
+        denominator=2*m['TP']+m['FA']+m['FN']
+        if denominator:vals.append(2*m['TP']/denominator)
+    if not vals:return (float('nan'),float('nan'))
     return (float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5)))
 
 
 def mcnemar(hit_a: set, hit_b: set, all_ev: set) -> Tuple[int, int, float, float]:
     n01 = len((all_ev & hit_b) - hit_a)
     n10 = len((all_ev & hit_a) - hit_b)
-    stat = (abs(n01 - n10) - 1) ** 2 / (n01 + n10) if n01 + n10 else 0.0
+    stat = max(0,abs(n01 - n10) - 1) ** 2 / (n01 + n10) if n01 + n10 else 0.0
     return n01, n10, float(stat), float(chi2.sf(stat, 1)) if n01 + n10 else 1.0
 
 

@@ -1,65 +1,181 @@
---- a/ai-cam/app/core/camera_worker.py	2026-11-25 09:29:17.911186896 +0700
-+++ b/ai-cam/app/core/camera_worker.py	2026-11-25 09:29:17.925401492 +0700
-@@ -28,6 +28,11 @@
+diff --git a/ai-cam/app/core/camera_worker.py b/ai-cam/app/core/camera_worker.py
+--- a/ai-cam/app/core/camera_worker.py
++++ b/ai-cam/app/core/camera_worker.py
+@@ -29,6 +29,7 @@
+ from ..tasks.intrusion.geometry import normalize_polygon
  from .capture import CaptureThread
  from .frame_buffer import LatestFrame
- 
-+try:  # mai-bench: log thực nghiệm, chỉ bật khi đặt biến môi trường MAI_BENCH_LOG_DIR
-+    from mai_bench.hook import FrameLogger as _MaiBenchLogger
-+except Exception:  # mai-bench chưa cài: bỏ qua, không ảnh hưởng hệ thống
-+    _MaiBenchLogger = None
-+
- 
++from .benchmark import create_logger, record_frame
+
+
  class CameraWorker:
-     def __init__(
-@@ -73,6 +78,9 @@
+@@ -74,6 +75,8 @@
+         self._session: Optional[EvidenceSession] = None
+         self._identity = runtime.identity()
          self._started_at = time.time()
- 
++        self._bench=create_logger(self.camera_id,self.logger)
++        self._bench_sample={}
+
          self.processed_frames = 0
-+        self._bench = _MaiBenchLogger.from_env(self.camera_id) if _MaiBenchLogger else None
-+        self._bench_tc = None
-+        self._bench_seq = None
          self.events_written = 0
-         self.last_detection_count = 0
-         self.last_event_type: Optional[str] = None
-@@ -101,6 +109,8 @@
-             except Exception as exc:
-                 self.logger.warning("Failed to finalize evidence session: %s", exc)
-             self._session = None
-+        if self._bench is not None:
-+            self._bench.close()
-         self.capture.stop()
-         if self.capture.is_alive():
-             self.capture.join(timeout=5)
-@@ -121,9 +131,11 @@
+@@ -120,6 +123,7 @@
+             except Exception:
+                 pass
+         self.logger.info("Camera worker stopped | id=%s", self.camera_id)
++        if self._bench is not None:self._bench.close()
+         return not self.capture.is_alive()
+
+     # ── per-frame ─────────────────────────────────────────────────────────
+@@ -130,7 +134,11 @@
+         if getattr(self, "_stopped", False):
+             return
+         self._last_process_at = now
+-        frame, captured_at, seq = self.buffer.sample()
++        if getattr(self,"_bench",None) is not None:
++            frame,capture_epoch,captured_at,seq=self.buffer.sample_details()
++            self._bench_sample={"capture_epoch_s":capture_epoch,"capture_monotonic_s":captured_at,"seq":seq}
++        else:
++            frame, captured_at, seq = self.buffer.sample()
          if frame is None or seq == self._last_processed_seq:
              return
-         self._last_processed_seq = seq
-+        self._bench_tc, self._bench_seq = _ts, seq
-         self._process_frame(frame)
- 
-     def _process_frame(self, frame: np.ndarray) -> None:
-+        _bench_t0 = time.perf_counter()
+         self.skipped_frames += max(0, seq - max(0, self._last_processed_seq) - 1)
+@@ -138,10 +146,14 @@
+         self.frame_age_ms = max(0., (time.monotonic() - captured_at)*1000)
+         if self.frame_age_ms > 1000 * getattr(self.settings, "max_frame_age_seconds", 1.):
+             self.stale_frames += 1
++            if getattr(self,"_bench",None) is not None:
++                self._bench.put({"type":"frame_drop","tw":time.time(),"reason":"STALE_FRAME",**self._bench_sample})
+             return
+         self._process_frame(frame, captured_at)
+
+     def _process_frame(self, frame: np.ndarray, captured_at=None) -> None:
++        bench_start_epoch=time.time() if getattr(self,"_bench",None) is not None else None
++        bench_start_monotonic=time.monotonic() if getattr(self,"_bench",None) is not None else None
+         started = time.perf_counter()
          try:
-             result = self.task.process(frame)
-         except Exception as exc:
-@@ -131,6 +143,9 @@
+             result = self.task.process(frame, context={"observed_at_ms": (captured_at if captured_at is not None else time.monotonic())*1000})
+@@ -149,6 +161,9 @@
+             self.last_error = str(exc)
              self.logger.exception("Task processing failed (%s): %s", self.name, exc)
              return
- 
-+        if self._bench is not None:
-+            self._bench.frame(time.time(), self._bench_tc, self._bench_seq,
-+                              (time.perf_counter() - _bench_t0) * 1000.0, result)
++
++        bench_task_end=time.time() if getattr(self,"_bench",None) is not None else None
++        bench_task_ms=(time.perf_counter()-started)*1000 if getattr(self,"_bench",None) is not None else None
+
          self.processed_frames += 1
-         self.last_detection_count = int(result.get("count", 0))
+         self._process_times.append(time.monotonic())
+@@ -161,16 +176,33 @@
+             self.active_tracks = 0
+
+         annotated = None
++        bench_annotation_start=time.perf_counter() if getattr(self,"_bench",None) is not None else None
++        annotation_ms=encoding_ms=None
          try:
-@@ -203,6 +218,9 @@
+             annotated = self.task.annotate(frame, result)
++            if bench_annotation_start is not None:
++                annotation_ms=(time.perf_counter()-bench_annotation_start)*1000
++                bench_encode_start=time.perf_counter()
+             self._preview_jpeg = encode_jpeg(annotated, self.settings.preview_jpeg_quality)
++            if bench_annotation_start is not None:encoding_ms=(time.perf_counter()-bench_encode_start)*1000
+             self._preview_ts = time.time()
+             self._preview_times.append(time.monotonic())
+         except Exception as exc:
+             self.logger.debug("Preview encoding failed (%s): %s", self.name, exc)
+
+         if self.task.is_event(result):
++            if getattr(self,"_bench",None) is not None:self._bench_confirmed_epoch=bench_task_end
+             self._emit_event(result, frame, annotated)
++
++        if getattr(self,"_bench",None) is not None:
++            record_frame(self._bench,self.task,self.logger,tw=time.time(),
++                         processing_started_epoch_s=bench_start_epoch,processing_ended_epoch_s=bench_task_end,
++                         processing_started_monotonic_s=bench_start_monotonic,
++                         ti=bench_task_ms,annotation_ms=annotation_ms,encoding_ms=encoding_ms,
++                         fsm_observed_ms=captured_at*1000 if captured_at is not None else None,
++                         target_fps=self.processing_fps,frame_age_ms=self.frame_age_ms,
++                         skipped_frames=self.skipped_frames,stale_frames=self.stale_frames,
++                         width=frame.shape[1],height=frame.shape[0],result=result,**self._bench_sample)
+
+         if self._session is not None:
+             try:
+@@ -225,6 +257,11 @@
+             event_time=event_time,
              camera_id=self.camera_id,
          )
- 
-+        if self._bench is not None:
-+            self._bench.event(event_id, backend_event_id, event_time)
 +
++        if getattr(self,"_bench",None) is not None:
++            self._bench.event(event_id,backend_event_id,event_time,
++                              confirmed_epoch_s=getattr(self,"_bench_confirmed_epoch",None),
++                              backend_response_epoch_s=time.time())
+
          if getattr(self.task, "supports_evidence_session", False) and annotated is not None:
-             self._session = EvidenceSession(
-                 self.settings,
+             if self._session is not None:
+@@ -316,6 +353,7 @@
+                 round(time.time() - self._preview_ts, 1) if self._preview_ts else None
+             ),
+             "last_error": self.last_error,
++            "benchmark":self._bench.describe() if getattr(self,"_bench",None) is not None else None,
+             "source_fps": getattr(self.source, "source_fps", None),
+             "capture_fps": rate(self.capture.capture_times),
+             "processing_fps_target": self.processing_fps,
+diff --git a/ai-cam/app/core/frame_buffer.py b/ai-cam/app/core/frame_buffer.py
+--- a/ai-cam/app/core/frame_buffer.py
++++ b/ai-cam/app/core/frame_buffer.py
+@@ -37,3 +37,7 @@
+         """Acquisition time on the same monotonic clock as inference scheduling."""
+         with self._lock:
+             return self._frame, self._monotonic_timestamp, self._sequence
++
++    def sample_details(self):
++        with self._lock:
++            return self._frame,self._timestamp,self._monotonic_timestamp,self._sequence
+diff --git a/ai-cam/app/core/pose_tracking.py b/ai-cam/app/core/pose_tracking.py
+--- a/ai-cam/app/core/pose_tracking.py
++++ b/ai-cam/app/core/pose_tracking.py
+@@ -4,6 +4,8 @@
+
+ class PoseTrackingSession:
+     def __init__(self, model) -> None:
++        import os
++        self._benchmark_enabled=os.getenv("MAI_BENCH_ENABLED","").lower()=="true"
+         from ultralytics.trackers.byte_tracker import BYTETracker
+         from ultralytics.utils import IterableSimpleNamespace, YAML
+         from ultralytics.utils.checks import check_yaml
+@@ -43,8 +45,10 @@
+                 selected.update(boxes=tracks[:, :-1])
+                 outputs.append(selected)
+         if not outputs:
++            if self._benchmark_enabled:self.benchmark_result=result[:0]
+             return result[:0]
+         combined = outputs[0]
+         if len(outputs) > 1:
+             combined.update(boxes=np.concatenate([o.boxes.data for o in outputs]))
++        if self._benchmark_enabled:self.benchmark_result=combined
+         return combined
+diff --git a/ai-cam/app/core/benchmark.py b/ai-cam/app/core/benchmark.py
+new file mode 100644
+--- /dev/null
++++ b/ai-cam/app/core/benchmark.py
+@@ -0,0 +1,22 @@
++"""Optional benchmark facade. Disabled path never imports the toolkit."""
++import os
++
++
++def create_logger(camera_id,logger):
++    if os.getenv("MAI_BENCH_ENABLED","").lower() != "true":return None
++    try:
++        from mai_bench.hook import FrameLogger
++        return FrameLogger.from_env(camera_id)
++    except Exception as exc:
++        logger.warning("Benchmark logging unavailable (%s)",type(exc).__name__)
++        return None
++
++
++def record_frame(bench,task,logger,**record):
++    if bench is None:return
++    try:
++        from mai_bench.hook import task_input
++        bench.frame({**record,**task_input(task)})
++    except Exception as exc:
++        bench.dropped+=1
++        logger.debug("Benchmark sample rejected (%s)",type(exc).__name__)

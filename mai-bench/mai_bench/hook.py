@@ -1,81 +1,103 @@
-"""Ghi log theo khung khi AI-Cam CHẠY THẬT (bật bằng biến môi trường MAI_BENCH_LOG_DIR).
-
-Được gọi từ app/core/camera_worker.py (xem patches/camera_worker.patch). Ghi qua một luồng
-riêng (queue) để không chặn suy luận. Mỗi camera một tệp/giờ: <dir>/<camera_id>/<YYYYmmdd_HH>.jsonl.gz
-
-Bản ghi khung:  {"type":"frame","tw":epoch_s,"tc":epoch_s_capture,"seq":n,"ti":ms,
-                 "tr":[[id,x1,y1,x2,y2,conf,ov,inside,state],...],"emit":[id,...]}
-Bản ghi sự kiện:{"type":"event","tw":epoch_s,"ai_event_id":..,"backend_event_id":..,"event_time":iso}
-"""
+"""Opt-in bounded telemetry. No image data, API calls or decision mutation."""
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import queue
+import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 
 class FrameLogger:
-    def __init__(self, root: str, camera_id: str):
-        self.dir = Path(root) / str(camera_id)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.q: "queue.Queue[dict]" = queue.Queue(maxsize=20000)
-        self.dropped = 0
-        self._fh = None; self._hour = None
-        self._stop = threading.Event()
-        self._th = threading.Thread(target=self._run, daemon=True, name=f"mai-bench-{camera_id}")
+    def __init__(self, root, camera_id, provenance=None, capacity=512):
+        self.camera_id=str(camera_id)
+        safe=self.camera_id if re.fullmatch(r"[A-Za-z0-9_-]{1,128}",self.camera_id) else hashlib.sha256(self.camera_id.encode()).hexdigest()
+        self.dir=Path(root)/safe
+        self.dir.mkdir(parents=True,exist_ok=True)
+        self.q=queue.Queue(maxsize=capacity)
+        self.dropped=self.written=self.errors=0
+        self._closed=False
+        self._stop=threading.Event()
+        self._file_id=uuid.uuid4().hex
+        self._th=threading.Thread(target=self._run,daemon=True,name=f"mai-bench-{safe}")
+        self.put({"type":"run_header","tw":time.time(),"camera_id":self.camera_id,"provenance":provenance})
         self._th.start()
 
     @classmethod
-    def from_env(cls, camera_id: str):
-        root = os.getenv("MAI_BENCH_LOG_DIR")
-        return cls(root, camera_id) if root else None
+    def from_env(cls,camera_id):
+        if os.getenv("MAI_BENCH_ENABLED","").lower() != "true": return None
+        root, manifest=os.getenv("MAI_BENCH_LOG_DIR"),os.getenv("MAI_BENCH_MANIFEST")
+        if not root or not manifest: raise ValueError("Enabled hook needs MAI_BENCH_LOG_DIR and MAI_BENCH_MANIFEST")
+        provenance=json.loads(Path(manifest).read_text(encoding="utf-8"))
+        if not provenance.get("manifest_id"): raise ValueError("Missing provenance manifest_id")
+        from .provenance import source_hashes,repo_root,git
+        runtime_repo=repo_root()
+        if provenance.get('source_hashes')!=source_hashes(runtime_repo) or provenance.get('repo_sha')!=git(runtime_repo,'rev-parse','HEAD'):
+            raise ValueError('Hook manifest differs from the active runtime source')
+        return cls(root,camera_id,provenance)
 
-    def put(self, rec: dict) -> None:
-        try:
-            self.q.put_nowait(rec)
-        except queue.Full:
-            self.dropped += 1   # không bao giờ chặn luồng suy luận
+    def put(self,record):
+        if self._closed:
+            self.dropped+=1; return
+        try: self.q.put_nowait({"schema_version":2,"camera_id":self.camera_id,**record})
+        except queue.Full: self.dropped+=1
 
-    def frame(self, tw: float, tc, seq, ti_ms: float, result: dict) -> None:
-        tr = []
-        for d in result.get("detections", []) or []:
-            b = d.get("box") or [0, 0, 0, 0]
-            tr.append([d.get("trackId"), *b, d.get("confidence"), d.get("roiOverlap"),
-                       bool(d.get("insideRoi")), d.get("state")])
-        emit = [d.get("trackId") for d in result.get("new_violations", []) or []]
-        self.put({"type": "frame", "tw": round(tw, 4), "tc": round(tc, 4) if tc else None, "seq": seq,
-                  "ti": round(ti_ms, 2), "tr": tr, "emit": emit})
+    def frame(self,record):
+        self.put({"type":"frame",**record})
 
-    def event(self, ai_event_id, backend_event_id, event_time) -> None:
-        self.put({"type": "event", "tw": round(time.time(), 4), "ai_event_id": ai_event_id,
-                  "backend_event_id": backend_event_id,
-                  "event_time": event_time.isoformat() if hasattr(event_time, "isoformat") else event_time})
+    def event(self,ai_event_id,backend_event_id,event_time,**timestamps):
+        self.put({"type":"event","tw":time.time(),"ai_event_id":ai_event_id,"backend_event_id":backend_event_id,
+                  "event_time":event_time.isoformat(),**timestamps})
 
-    def _file(self):
-        hour = time.strftime("%Y%m%d_%H")
-        if hour != self._hour:
-            if self._fh:
-                self._fh.close()
-            self._fh = gzip.open(self.dir / f"{hour}.jsonl.gz", "at", encoding="utf-8")
-            self._hour = hour
-        return self._fh
+    def describe(self):
+        return {"queued":self.q.qsize(),"capacity":self.q.maxsize,"dropped":self.dropped,"written":self.written,
+                "write_errors":self.errors,"closed":self._closed,"writer_alive":self._th.is_alive()}
 
     def _run(self):
-        last_flush = time.time()
-        while not self._stop.is_set() or not self.q.empty():
-            try:
-                rec = self.q.get(timeout=0.5)
-                self._file().write(json.dumps(rec, separators=(",", ":")) + "\n")
-            except queue.Empty:
-                pass
-            if self._fh and time.time() - last_flush > 5:
-                self._fh.flush(); last_flush = time.time()
-        if self._fh:
-            self._fh.close()
+        handle=None
+        try:
+            handle=gzip.open(self.dir/f"{time.strftime('%Y%m%d_%H',time.gmtime())}_{self._file_id}.jsonl.gz","wt",encoding="utf-8")
+            while not self._stop.is_set() or not self.q.empty():
+                try: rec=self.q.get(timeout=.1)
+                except queue.Empty: continue
+                try:
+                    handle.write(json.dumps(rec,separators=(",",":"),allow_nan=False)+"\n")
+                    self.written+=1
+                except Exception:
+                    self.errors+=1; self.dropped+=1
+                finally: self.q.task_done()
+            handle.write(json.dumps({"type":"logger_health","tw":time.time(),"camera_id":self.camera_id,
+                                      "dropped":self.dropped,"written":self.written,"write_errors":self.errors})+"\n")
+        except Exception:
+            self.errors+=1
+            while True:
+                try:self.q.get_nowait();self.dropped+=1;self.q.task_done()
+                except queue.Empty:break
+        finally:
+            if handle: handle.close()
 
     def close(self):
-        self._stop.set(); self._th.join(timeout=5)
+        self._closed=True
+        self._stop.set()
+        self._th.join(timeout=5)
+        return not self._th.is_alive()
+
+
+def task_input(task):
+    session=getattr(task,"_pose_session",None)
+    result=getattr(session,"benchmark_result",None)
+    if result is None:return {}
+    rows=[]
+    if result.boxes is not None and result.boxes.id is not None:
+        poses=result.keypoints.data.tolist() if getattr(result,"keypoints",None) is not None else None
+        for i,(b,tid,c,cls) in enumerate(zip(result.boxes.xyxy.tolist(),result.boxes.id.tolist(),result.boxes.conf.tolist(),result.boxes.cls.tolist())):
+            row={"track_id":int(tid),"box":b,"confidence":float(c),"class_id":int(cls)}
+            if poses is not None:row["keypoints"]=poses[i]
+            rows.append(row)
+    return {"tracked":rows,"class_names":session.model.names,
+            "effective_config":vars(task.config).copy()}

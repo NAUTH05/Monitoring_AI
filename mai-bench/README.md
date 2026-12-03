@@ -1,174 +1,283 @@
-# mai-bench – công cụ đo thực nghiệm cho Smart Monitoring AI
+# MAI-BENCH 0.2 — versioned MonitoringAI evaluation
 
-Bộ công cụ thu và tính **toàn bộ số liệu thực nghiệm** của bản thảo 03d (Mục 6.7, 7, 8, 9.2, Bảng 6, Bảng 7, Hình 5, Hình 6). Công cụ dùng được cho cả hệ thống đang chạy thật lẫn video đã ghi. Mọi chỉ số đều được xuất thành tệp `results.md`, trình bày theo đúng các mục cần điền trong bài.
+This toolkit measures the checked-out **dev** implementation through its actual
+`IntrusionTask`, not an independent bbox/FSM approximation. Keep the repository
+commit, source digests, model hashes, tracker YAML, configuration, dataset splits
+and clock metadata with every run. The current compatibility target starts at
+`ade038b8da08120b9fc82232a5dec7114429bab8`; optional instrumentation changes are
+also hashed. A different commit requires explicit configuration and equivalence
+validation. No database migration, camera edit or model replacement is required.
 
-> **Nguyên tắc thiết kế**
-> - Phần tốn tài nguyên (YOLO + ByteTrack) chỉ chạy **một lần** cho mỗi video.
-> - Các luật C0–C5, việc quét τ/T_d và các phép kiểm định chạy lại từ log trong vài giây đến vài phút, không cần GPU.
-> - Máy trạng thái trong công cụ đã được kiểm thử **khớp tuyệt đối** với `IntrusionTracker` của repo (`tests/test_equivalence.py`, 34 ca).
+## Layout and installation
 
-> **Phạm vi sau khi đổi luật live:** C0–C5 và `replay` trong bộ này vẫn là thí nghiệm
-> bbox/điểm chân ước lượng cũ, không phải luật đầu gối/cổ chân của runtime mới.
-> `test_equivalence.py` xác nhận FSM/hình học cũ, không xác nhận toàn bộ pipeline
-> pose. Không gọi kết quả C2 là độ chính xác của hệ thống pose hiện tại.
+```text
+Monitoring_AI/
+  ai-cam/                  deployed code and model weights
+  backend/                 Prisma schema and delivery implementation
+  mai-bench/
+    mai_bench/             toolkit
+    tests/                 strict compatibility and regression tests
+    config.example.yaml    version 2 configuration
+    config.yaml            local configuration (ignored)
+    data/                  local video lists, labels, ROI and logs (ignored)
+    runs/                  generated artifacts (ignored)
+    docs/                  audit and versioned Word guide
+```
 
-## 1. Cài đặt
+Use the same Python, PyTorch, Ultralytics and OpenCV versions as AI-Cam. Add the
+scientific dependencies to a dedicated benchmark environment; do not upgrade a
+running inference environment merely to install a benchmark.
+
+Windows PowerShell:
+
+```powershell
+cd C:\Work\PROJECTS\monitoringAI\mai-bench
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Install the exact deployed torch/ultralytics/opencv versions and CUDA build.
+Copy-Item config.example.yaml config.yaml
+$env:MAI_REPO = (Resolve-Path ..).Path
+.\.venv\Scripts\python.exe -m pytest tests -q
+.\.venv\Scripts\python.exe -m mai_bench check -c config.yaml
+```
+
+Linux equivalents:
 
 ```bash
-cd mai-bench
-pip install -r requirements.txt
-# lệnh replay cần ultralytics: dùng ĐÚNG venv / phiên bản của ai-cam
-# (vd .\.venv\Scripts\activate trong thư mục ai-cam)
-python -m pytest tests -q        # kiểm tra công cụ khớp với code AI-Cam (đặt MAI_REPO=../Monitoring_AI)
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+export MAI_REPO="$(realpath ..)"
+.venv/bin/python -m pytest tests -q
+.venv/bin/python -m mai_bench check -c config.yaml
 ```
 
-**Chạy thử ngay với dữ liệu giả lập**, không cần camera hay GPU:
+Set `production.repo`, checkpoint paths and `expected_commit` deliberately.
+`check` needs a valid local dataset manifest and the receipt produced by the
+entire test suite. Missing repositories, skipped tests, failures or changed
+source hashes fail compatibility. The historical tool's default run skipped
+33 tests; supplying the real repo exposed 31 failures. Those runs were not passes.
 
-```bash
-python tests/make_demo.py demo
-python -m mai_bench check  -c demo/config.yaml
-python -m mai_bench rules  -c demo/config.yaml
-python -m mai_bench live   -c demo/config.yaml
-python -m mai_bench collect -c demo/config.yaml --events-csv demo/runs/demo/live/events_db.csv
-python -m mai_bench report -c demo/config.yaml
-# mở demo/runs/demo/report/results.md
+## Five-minute demonstration
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests -q
+.\.venv\Scripts\python.exe tests/make_demo.py demo
+.\.venv\Scripts\python.exe -m mai_bench check -c demo/config.yaml
+.\.venv\Scripts\python.exe -m mai_bench rules -c demo/config.yaml
+.\.venv\Scripts\python.exe -m mai_bench tune -c demo/config.yaml
+.\.venv\Scripts\python.exe -m mai_bench report -c demo/config.yaml
 ```
 
-Số liệu demo là giả, chỉ dùng để làm quen với công cụ.
+Use a new demo directory when repeating. This fixture contains synthetic tracked
+boxes and placeholder video files. It tests rule/statistical/report plumbing,
+not neural-network accuracy, hardware performance or live delivery.
+**SYNTHETIC / NOT FOR PUBLICATION** appears in the report and plot. Never copy
+these values into either paper.
 
-## 2. Tổng quan quy trình
+## Deployed policies and research rules
 
-```
-                 ┌──────────── OFFLINE (video đã ghi, đo chất lượng phát hiện) ───────────┐
- record ──► video + frames.csv ──► label ──► labels.csv / negatives.csv
-                     │                                   │
-                     └──► replay (YOLO+ByteTrack @ f) ──► detections ──► rules C0–C5 ──► report
-                 └────────────────────────────────────────────────────────────────────────┘
-                 ┌──────────── LIVE (hệ thống thật, đo độ trễ / tốc độ / tài nguyên) ─────┐
- AI-Cam + patch hook ──► hook_logs ──► live          (f', rơi khung, dao động, t_inf)
- Backend PostgreSQL + log pm2 ──► collect            (t_api, t_notify, ảnh bằng chứng, Telegram)
- monitor (CPU/RAM/GPU) + scale.csv ──► report        (Bảng 7)
-                 └────────────────────────────────────────────────────────────────────────┘
-```
+`production.policy` records the deployed-task policy explicitly. LEGACY uses
+the actual pose model and confident knees/ankles; NORMAL and CUSTOM use actual
+bbox overlap; HIGH also retains reliable observations, motion entry, short gaps,
+fast confirmation and identity continuity. Rider mode keeps motorcycle/bicycle
+classes from checkpoint metadata. A person-only checkpoint has no invented
+vehicle capability. Models are shared; trackers are private to each stream.
 
-| Lệnh | Việc | Số liệu cho bài |
-|---|---|---|
-| `record` | Ghi video từ RTSP/webcam kèm giờ thực từng khung | Đầu vào cho gán nhãn, độ trễ đầu – cuối |
-| `label`, `kappa` | Gán nhãn sự kiện, đoạn âm tính; tính κ | 7.1 |
-| `replay` | YOLO + ByteTrack lấy mẫu đúng f, dùng thời gian video | t_inf (Tính chất 2) |
-| `rules` | Sinh cảnh báo C0–C5 | Bảng 5, 6 |
-| `live` | Phân tích log hook khi chạy thật | 4.1, 6.7, Bảng 7 |
-| `collect` | Lấy sự kiện, Telegram, bằng chứng từ backend | Tính chất 2, Mục 8 |
-| `monitor` | Ghi CPU/RAM/GPU | Bảng 7 |
-| `snapshot` | Ảnh hiện trường đã làm mờ mặt | Hình 5 |
-| `report` | Tính mọi chỉ số, kiểm định; xuất bảng, hình | Bảng 6, 7; Hình 6; 6.5; 7.5; 7.6; 9.2 |
-| `check` | Kiểm tra cấu hình và dữ liệu | – |
+`fsm` records **historical manuscript-4b** parameters. C0–C5 always mean those
+research variants: C0 new ID; C1 one-frame overlap; C2 original dwell persistence;
+C3 reset entering dwell; C4 bbox bottom-center; C5 bbox/foot hybrid. They do not
+change production algorithms and are never silently upgraded to current dev.
+Use identical detector caches when comparing these research rules.
 
-## 3. Chuẩn bị
+The actual task is reported as `DEV_DECLARED` until camera configuration and
+camera-to-video identity are evidenced. `C2_default` is reserved for
+`production.baseline_origin: CAMERA_EXPORT` with a `camera_config_file` for each
+video. Each export must contain `origin: READ_ONLY_CAMERA_EXPORT`, `repo_sha`,
+`camera_id`, `intrusion_config`, and `source_mapping_verified: true`. Do not set
+that flag without verifying the source. Saved configuration is distinct from
+observed runtime behavior; a read-only DB export alone proves no actual FPS.
 
-1. **Cấu hình:** chép `config.example.yaml` thành `config.yaml`. Khối `fsm:` phải khớp `ai-cam/.env` của máy triển khai.
-2. **ROI:** mỗi camera một tệp `data/roi/<cam>.json`, có cùng định dạng với `roiPolygon` trong ứng dụng (`[{"x":..,"y":..}]`, toạ độ chuẩn hoá). Lấy từ giao diện quản trị hoặc bảng `camera_modules.config` trong cơ sở dữ liệu.
-3. **Vạch băng dính:** dán băng dính màu theo đúng biên ROI trên sàn, để người gán nhãn quyết định theo vị trí vật lý.
-4. **`data/videos.csv`:** mỗi video một dòng.
+## Full scientific workflow
 
-```
-video,phien,split,camera_id,roi_file,frames_csv
-cam01_P01.mp4,P01,val,<uuid camera trong DB>,data/roi/cam01.json,data/videos/cam01_P01.frames.csv
-```
+1. Freeze dev SHA and models. Archive environment versions, model/ROI hashes,
+   camera exports and notification schema. Never substitute main. Record measured
+   clock offsets and uncertainty for recorder, AI-Cam and backend. API/database
+   credentials belong in environment variables, not tracked YAML or reports.
+2. Collect authorized clips from at least two camera positions and separate
+   sessions. `record --src ... --out ... --minutes ...` records encoded-video
+   time and decoded-frame arrival wall/monotonic clocks. Arrival is not sensor
+   exposure time. Camera/source FPS, capture FPS, target inference
+   FPS, measured inference FPS, preview FPS and recording FPS are different.
+3. Create `videos.csv` with `video,phien,split,camera_id,roi_file,annotations_complete`.
+   Splits are train/val/test by session; exploratory footage is separate.
+   Export normalized ROI polygons from the existing module configuration.
+   Additional columns are `frames_csv`, `cadence_csv`, `camera_config_file`.
+4. Annotate physical intrusion intervals independently of the tested rule.
+   Use `label -c config.yaml --video clip.mp4 --annotator A` and annotator B on
+   the agreed shared cohort. Preserve `labels_A.csv`, `labels_B.csv`, adjudicated
+   `labels.csv`, negative intervals and coverage records. Do not count an empty
+   label file as evidence of no intrusion. Mark `annotations_complete: true`
+   only after adjudication, including negative-only videos.
+5. Compute Cohen kappa on explicitly jointly reviewed video coverage; document
+   window size, cohort duration, positive prevalence and number of annotators.
+   Set `data.review_coverage_csv` to a CSV with
+   `video,annotator,t_start_s,t_end_s`, then run
+   `kappa -c config.yaml --a A --b B`. This includes jointly reviewed negative-only
+   videos and never invents five seconds of negative coverage after an event.
+   At least 20% shared annotation and kappa >=.8 are the paper's planned targets,
+   not achieved measurements. Resolve disagreements before final evaluation.
+6. Set `project.data_kind: EMPIRICAL` only for complete real annotations. Run
+   tests and `check`, then `replay`. Raw cache v2 retains classes, full pose
+   keypoints, confidence, IDs, source sequence, PTS, FSM timestamps and diagnostics.
+7. Run `rules`, then `tune` on validation only. `selection.json` freezes chosen
+   historical parameters and validation-cache/label hashes. `report` refuses a
+   changed freeze. Never tune on the final test split.
+8. Collect optional instrumented logs and bounded read-only DB data for the
+   same explicit camera/time cohort. Record resource and camera-scale trial
+   intervals. Run `live`, `collect`, then `report`.
+9. Inspect missing evidence before touching manuscript 4a. Keep placeholders
+   where validation is incomplete. Original 4a/4b DOCX files remain unchanged.
+   Theoretical hypotheses require the assumptions described in the audit;
+   fast entry, pose contact and ID recovery invalidate several old equivalences.
 
-   - `split` nhận một trong các giá trị `train`/`val`/`test`, chia **theo phiên**. Lệnh `check` báo lỗi nếu một phiên nằm ở hai tập.
-   - `camera_id` là id camera trong bảng `cameras`, dùng để ghép với sự kiện trong cơ sở dữ liệu.
-   - `frames_csv` chỉ cần cho các phiên dùng để đo độ trễ khi chạy thật.
+## Cadence and timestamps
 
-## 4. Đo offline: chất lượng phát hiện (Bảng 6, Hình 6)
+`replay.mode: fixed_cadence_offline` samples presentation timestamps at the
+explicit target rate. FSM time is video presentation time. Offline inference
+duration is recorded separately and cannot be advertised as live throughput.
 
-```bash
-# 1) ghi video (nên quay nhiều phiên ngắn, ≥ 25% sự kiện có chân bị che)
-python -m mai_bench record --src rtsp://user:pass@cam01/stream --out data/videos/cam01_P01.mp4 --minutes 30
-# 2) gán nhãn (2 người gán nhãn, mỗi người một --annotator, trên ít nhất 20% số video)
-python -m mai_bench label -c config.yaml --video cam01_P01.mp4 --annotator A
-python -m mai_bench label -c config.yaml --video cam01_P01.mp4 --annotator B
-python -m mai_bench kappa -c config.yaml --a A --b B          # yêu cầu κ ≥ 0,8
-#    sau khi thống nhất, chép bản cuối thành data/labels.csv và data/negatives.csv
-# 3) kiểm tra dữ liệu
-python -m mai_bench check -c config.yaml
-# 4) chạy mô hình (GPU, 1 lần / video)
-python -m mai_bench replay -c config.yaml
-# 5) luật C0–C5 + báo cáo
-python -m mai_bench rules  -c config.yaml --repo ../Monitoring_AI
-python -m mai_bench report -c config.yaml --repo ../Monitoring_AI
-```
+`observed_cadence` requires a per-video `cadence_csv` with
+`source_frame_index,t_video_s,capture_monotonic_s,processing_started_epoch_s,source_sequence,stale`.
+The mapping must come from measured logs and video alignment. A capture sequence
+is not automatically a recorder frame number. Stale samples never advance the
+task/FSM; omitted samples model frames not processed by the scheduler. This mode
+re-evaluates the actual task on the mapped visual observations. It cannot recover
+unknown network/decode delays or unrecorded images.
 
-**Lưu ý về `replay`:** lệnh này lấy mẫu khung theo `fsm.f` dựa trên **dấu thời gian của video**, và FSM dùng thời gian video. Vì vậy kết quả không phụ thuộc tốc độ của máy đánh giá. Đây là chỗ khác với `scripts/evaluate_person_detector.py` trong repo: script đó xử lý mọi khung và tính thời gian theo đồng hồ máy (xem notes.md, mục 2.5).
+## Optional live instrumentation
 
-## 5. Đo khi chạy thật (độ trễ, tốc độ khung, Telegram, Bảng 7)
+Current dev worker signatures are instrumented directly. Do not apply the old
+patch to an unrelated revision. The regenerated patch is for the recorded base
+only; the checked-out code already contains it. Disabled mode never imports
+the benchmark package or retains tracking results for logging.
 
-**Bước 1 – bật hook ghi log trong AI-Cam.** Bước này chỉ cần làm một lần, và có thể gỡ bằng `git apply -R`.
+Generate a run manifest (`check` creates one under the configured run's
+`provenance/` folder), then explicitly enable:
 
-```bash
-cd ../Monitoring_AI
-git apply ../mai-bench/patches/camera_worker.patch
-# trong môi trường chạy AI-Cam:
-set PYTHONPATH=<đường dẫn>\mai-bench          (Windows)   |  export PYTHONPATH=<đường dẫn>/mai-bench
-set MAI_BENCH_LOG_DIR=D:\mai_logs                         |  export MAI_BENCH_LOG_DIR=/data/mai_logs
-# khởi động lại AI-Cam (pm2 restart ...)
-```
-
-Hook chỉ hoạt động khi biến `MAI_BENCH_LOG_DIR` được đặt. Nó ghi log qua một luồng riêng, không chặn suy luận. Mỗi camera tạo một tệp `.jsonl.gz` cho mỗi giờ.
-
-**Bước 2 – phiên đo độ trễ đầu – cuối.**
-- Trong lúc hệ thống chạy, dùng `record` để ghi hình từ cùng camera. Máy ghi hình phải được đồng bộ NTP với máy AI-Cam và máy backend.
-- Diễn các kịch bản xâm nhập, sau đó gán nhãn video vừa ghi.
-- Khai báo `frames_csv` cho video đó trong `videos.csv`.
-
-**Bước 3 – thu dữ liệu.**
-
-```bash
-python -m mai_bench live    -c config.yaml                              # f', rơi khung, dao động, t_inf
-python -m mai_bench collect -c config.yaml --since 2026-12-01T08:00:00Z --until 2026-12-01T12:00:00Z
-```
-
-Lệnh `collect` đọc các bảng `events`, `telegram_delivery_logs` và `evidence` từ PostgreSQL (theo `live.db_url`). Lệnh này còn đọc log pm2 của backend (`live.backend_logs`), vì khi gửi ảnh thất bại, backend tự gửi lại bằng văn bản nhưng vẫn ghi trạng thái `SENT`. Chỉ trong log mới có dòng `sendPhoto failed for delivery <id>` để nhận ra trường hợp này.
-
-**Bước 4 – Bảng 7 (khả năng mở rộng).** Với mỗi mức số camera (1, 2, 4, 8):
-- bật đúng số camera đó trong giao diện;
-- chạy `python -m mai_bench monitor -c config.yaml --tag cams4` trong 10 phút, lặp lại 5 lần;
-- ghi thời điểm bắt đầu và kết thúc (epoch) của từng lần vào `data/scale.csv`:
-
-```
-tag,cameras,start_epoch,end_epoch
-cams4_r1,4,1764583200,1764583800
+```powershell
+$env:PYTHONPATH = (Resolve-Path .).Path
+$env:MAI_BENCH_ENABLED = 'true'
+$env:MAI_BENCH_LOG_DIR = 'D:\mai-logs\run-001'
+$env:MAI_BENCH_MANIFEST = 'D:\runs\run-001\provenance\check-HASH.json'
+# Restart the user's AI-Cam service using its normal service command.
 ```
 
-Lệnh `report` sẽ ghép log hook và log monitor theo từng khoảng thời gian này.
+On Linux use `export NAME=value`. The hook uses one bounded 512-record queue per
+worker, never writes images and does not change decisions. Logs include capture
+epoch/monotonic clocks, actual task time, processing clocks, annotation/encoding
+times, source sequence, per-camera target, skipped/stale counters, raw task inputs,
+decisions, confirmation timestamps and AI/backend event ID mappings. A final
+`logger_health` records dropped samples and write failures. Collect closed log
+files; missing shutdown records or drops invalidate completeness claims.
 
-## 6. Kết quả
+Rollback: unset `MAI_BENCH_ENABLED`, `MAI_BENCH_LOG_DIR` and
+`MAI_BENCH_MANIFEST`, then restart normally. No model/database/config rollback
+is needed. From the `mai-bench` directory, inspect
+`git -C .. apply --reverse --check mai-bench/patches/camera_worker.patch` first;
+remove `--check` only when deliberately removing this instrumentation. Never force it
+against another revision. Log folders may be retained for reproducibility.
 
-Kết quả nằm trong thư mục `runs/<exp>/report/`:
+Measure overhead with `scripts/benchmark_hook_overhead.py`; it runs paired
+on/off native capture/inference/JPEG workloads, in alternating order. Short
+trials do not establish full scalability. Do not run other GPU benchmarks
+concurrently. The paper's Table 8 needs five independent ten-minute trials at
+each intended camera count, with original resolution/recording quality retained.
+Use `monitor --tag ...` for CPU/RAM/GPU logs and record `scale.csv` intervals.
 
-| Tệp | Nội dung |
+## PostgreSQL, evidence and Telegram
+
+`collect --since ISO --until ISO` uses a read-only transaction and explicit
+dataset camera IDs (or `live.camera_ids`). Set `MAI_BENCH_READONLY_DSN`; use a
+read-only database role. psycopg 3 is preferred; psycopg2 is supported for the
+existing AI-Cam environment. No historical evidence is opened unless
+`live.inspect_evidence: true` is configured for the evaluation cohort.
+
+Outputs retain `events_db.csv`, `deliveries_db.csv` and `evidence_db.csv` separately.
+Prisma's `media_outcome` values mean PHOTO_SENT, TEXT_ONLY_SENT, PHOTO_PENDING
+or PHOTO_FAILED. **SENT + PHOTO_FAILED means text fallback, not photo success.**
+Unknown media outcomes remain unknown. Photo rates use explicitly documented
+delivery-row/photo-requested denominators; multi-recipient outcomes are not
+silently converted to event success. Telegram acknowledgement does not prove
+that a human read the message.
+
+Evidence metadata, file/object existence, byte readability and decodability are
+separate fields. Local roots are canonicalized; traversal and symlink escapes
+are rejected. MinIO reads use the configured endpoint/bucket and credentials
+named by environment variables (`pip install minio` when used). No database URL
+can select a network host; URL-derived paths are only resolved through configured
+storage. Read sizes and image dimensions are bounded.
+
+Live latency requires measured `recorder_s,aicam_s,backend_s,measured_at,
+uncertainty_ms` offsets. Core latency is GT entry to backend persistence;
+Telegram latency is persistence to API acknowledgement per delivery; E2E is GT
+entry to that acknowledgement. Event construction time is not rule confirmation.
+Missing offsets/mappings stay NOT MEASURED. Match by the assigned ground-truth
+event ID, not the earliest overlapping label.
+
+Declare `live.gt_time_reference`. The recorder produces `decoded_frame_arrival`;
+that reference omits unknown sensor/network/decode delay. Actual E2E remains
+NOT MEASURED unless independently calibrated GT mappings justify
+`synchronized_external_ground_truth`. Correct clock offsets alone do not measure
+capture delay. Live FPS uses processing monotonic time and separates logger
+sessions; historical epoch-only logs require a clock-stability check.
+
+## Metrics and manuscript exports
+
+TP is a uniquely matched physical intrusion; FN is an unmatched intrusion;
+FA is an unmatched alert outside eligible intrusion intervals; DUP is an extra
+alert for an already matched intrusion. Paper precision is TP/(TP+FA), strict
+operational precision is TP/(TP+FA+DUP), recall is TP/(TP+FN), and F1 uses the
+paper convention. Duplicate alert records and duplicate GT IDs are errors.
+Negative-only sessions must contribute exposure and cluster bootstrap sampling.
+Undefined denominators remain null, not invented zero accuracy.
+`dup_per_intrusion` divides DUP by all GT episodes; `dup_per_tp` separately
+describes duplicates per matched episode. They have different denominators.
+
+| Manuscript 4a location | Artifact |
 |---|---|
-| `results.md` | **Tra cứu nhanh: mục trong bài → giá trị để điền** |
-| `results.json` | Mọi giá trị, dạng máy đọc được |
-| `table6.csv`, `table6_strata.csv` | Bảng 6 và kết quả theo tầng (KTC Wilson, F1 bootstrap theo phiên) |
-| `mcnemar.csv` | Kiểm định McNemar, p hiệu chỉnh Holm |
-| `sweep_val.csv`, `fig6_pr.png` | Quét τ × T_d trên validation; Hình 6 |
-| `table7.csv` | Bảng 7 (trung bình ± độ lệch chuẩn theo số camera) |
-| `../live/latency.csv`, `events_db.csv` | Độ trễ từng sự kiện; giao nhận Telegram |
+| Table 3 dataset | table3_dataset.csv |
+| Table 4 event results | table4_event_results.csv |
+| Table 5 stratified results | table5_stratified.csv |
+| Table 6 hypothesis validation | table6_hypotheses.csv |
+| Table 7 operational latency/delivery | table7_operational.csv |
+| Table 8 scalability | table8_scalability.csv |
+| Figure 2 validation PR | fig2_validation_pr.png |
+| Figure 3 field example | human privacy review required |
 
-**Ý nghĩa các nhãn cấu hình trong `results.md`:**
-- `C2_default` là baseline **bbox lịch sử**, chạy bằng `IntrusionTracker` thật của repo khi có `--repo`; không đại diện cho luật pose live.
-- C2–C5 dùng tham số τ, T_d chọn trên tập validation.
+`evidence-map.json` links locations and metrics to result files/hashes, source
+datasets, run ID, code commit and calculation method. `missing-evidence.md`
+lists unresolved measurements. Figure 3 candidates must be reviewed for all
+faces and identifying details; a top-of-box blur does not certify privacy.
 
-**Các mục `results.md` chưa tự điền được:**
-- **κ:** lấy từ lệnh `kappa`.
-- **Thông số hình học camera:** đo tại hiện trường, rồi tính lại bằng `sim.py` (notes.md 3.2).
-- **Hình 5:** tạo bằng `snapshot`, sau đó **kiểm tra bằng mắt** rằng mặt đã được làm mờ đủ.
+## Troubleshooting
 
-## 7. Giới hạn đã biết
+- No compatibility receipt: run the whole suite; partial/skipped tests cannot
+  authorize compatibility. Missing pandas/scipy means setup is incomplete.
+- Source/commit drift: choose the correct dev checkout and rerun tests; do not
+  relabel stale outputs as current.
+- Old bbox cache: replay with v2 inputs. Pose joints and vehicle classes cannot
+  be recovered from old track/bbox/confidence rows.
+- Changed policy/cache/validation data: use a new run directory and retune on val.
+  Cache headers also bind source/adapter hashes, source-video and ROI hashes,
+  mapped cadence, camera exports and the actual selected checkpoint (including
+  TensorRT engines). Regenerate stale caches; never copy a current manifest onto
+  an old inference run.
+- No labels or incomplete review: use UNLABELLED; scientific accuracy stays null.
+- Logger unavailable: check the explicit enable flag, manifest path and package
+  import path. Inspect dropped/write-error/close counters before using logs.
+- No photo outcome: report unknown; do not infer success from SENT or log regex.
+- Missing live clocks/logs: do not add offline percentiles to async delivery
+  percentiles and call the sum measured E2E latency.
 
-- **Ước lượng σ (đổi định danh):** chỉ dùng các sự kiện một người (`so_nguoi = 1`).
-- **Tham số nhiễu a, b:** ước lượng từ các khung nằm ngoài mọi khoảng nhãn ±1 s. Nếu video có người vào ROI mà không được gán nhãn, a và b sẽ bị lệch, nên cần gán nhãn đầy đủ.
-- **`live_latency`:** giả định ba đồng hồ (máy ghi hình, AI-Cam, backend) đã đồng bộ NTP. Cần ghi lại độ lệch đồng hồ vào bài.
-- **Cột L_core p95 của Bảng 7:** chỉ có khi các lần chạy mở rộng cũng được ghi hình và gán nhãn.
-- **`snapshot`:** chỉ làm mờ phần trên 30% của mỗi hộp người. Ảnh vẫn phải được kiểm tra thủ công.
+See `docs/compatibility-audit.md` for executed commands, measured short trials,
+source-level evidence, manuscript assumptions and outstanding scientific work.

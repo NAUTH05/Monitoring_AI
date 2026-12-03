@@ -1,0 +1,624 @@
+{
+  "schema_version": 2,
+  "run_id": "real-unlabelled-legacy-v4",
+  "data_kind": "UNLABELLED",
+  "command": "audit-provenance",
+  "repo_sha": "ade038b8da08120b9fc82232a5dec7114429bab8",
+  "repo_branch": "dev",
+  "repo_dirty": true,
+  "source_hashes": {
+    "ai-cam/app/tasks/intrusion/task.py": "23e0c4fb66ce474d4676588dfdb397138cc9fe8f57c3ca1b5cd268fca02ec96a",
+    "ai-cam/app/tasks/intrusion/state.py": "6941fd269d79f6b66ef4e15562dc46ba2c0cc6628b2d653a18148d742b842ad7",
+    "ai-cam/app/tasks/intrusion/geometry.py": "a0c3ba89ecd70fc00b45b8ae6b598c46789077ea66e94228cc6aed5a3a74fc89",
+    "ai-cam/app/tasks/intrusion/association.py": "24ecd85ac8ed46dd835dcfce5d61c8e2281c71ab547afb6214dd9a1351c3f3ef",
+    "ai-cam/app/core/camera_worker.py": "1e956c334d6269ae0d6978faa6aea56e1c82d7c3b5929088f0656b9598cbade5",
+    "ai-cam/app/core/stream_manager.py": "29283784f71f7998909e968fa6e35d1356e93433dd5a17c80197ee92d4992690",
+    "ai-cam/app/core/model_registry.py": "8fcef51b67fee52e5ae6f9fe0d51fd0b273e9e9a6977970b2856e265215299dc",
+    "ai-cam/app/core/pose_tracking.py": "81a3b4c904144ef68211ed281ed49783074d397da0d1c5cfea9bad582baeaa02",
+    "ai-cam/app/core/camera_config.py": "fdbf3020ed4e53c4c9d7302f33128e99c37a0fb851d9ce2c09e9ac2c8bf2a5aa",
+    "ai-cam/app/core/capture.py": "aa8e231f88ae06d02438b1a14ade627347e800b413bcc67aa259e3d6ac4134f1",
+    "ai-cam/app/core/frame_buffer.py": "cd3ff3e760cdf70dbba0d01a5d51efd7cac30aa74a6054571063d5d26a9a567b",
+    "ai-cam/app/config.py": "db687927e08b011281747cd13d37fe4fa2b7971e60c5d3d30fe315a077bc63da",
+    "backend/prisma/schema.prisma": "6a8d1c1c93b25c54069f76db127039d59de0bbaebc588499436903559cfb72d2",
+    "backend/src/services/telegram/telegram.dispatcher.ts": "aa8f09871c55b373beb0069e46d215adea9d9ae4ed84879754cc88974974a0b2",
+    "ai-cam/app/core/benchmark.py": "a7a44425d9ccfd16a02b6b00df15fb2110ddb53ac61fe22b76d9becbe0e4fb05",
+    "backend/src/services/telegram/telegram.evidence.ts": "0d833246a1d3144b3a4511f21cd07b41bda71992c410e64eee5ba5c7fe9322ae"
+  },
+  "benchmark_version": "0.2.0",
+  "benchmark_commit": "ab2085f9c50179f02d94387ed055a1b224578ea1",
+  "benchmark_source_hashes": {
+    "mai_bench/__init__.py": "006210e42a1cc0efedb0aa2dfffb4766027d5e5cd1a929895b093b6cade0a09b",
+    "mai_bench/__main__.py": "4ad3af13c178b692e7ecb4f42b3c44ed53b6aea4a49c639f31bdd0f1cc330451",
+    "mai_bench/check.py": "9b72998badedb0fa6632d5bafae694865f2fc1666dab94373366a6f9eb7359d8",
+    "mai_bench/common.py": "479ddd1295a877b9f8a807fc409172af6fea479a8e81a7990021676eba6fd0a3",
+    "mai_bench/evidence.py": "a34e3ef4e3c9aa9b4c9849f311048e043277d5967f13adacb3b30c65faaff59f",
+    "mai_bench/fsm.py": "f86ee7e1fde92a00483686b12b5ce9f7947f742cb2264d7110e59029e3c7fc75",
+    "mai_bench/hook.py": "a43722c34454e8347d366ccb394060d9c0b194b4923febd562bd7392450b8f92",
+    "mai_bench/label.py": "d18e0680b510ccf34e89ccc697578cc2450a842c715fa05b672f589a06f4af85",
+    "mai_bench/live.py": "7f8323874fc31bcde645f0fb9dd9b2d9a684f5e468ca579fcfc295f9388e64d9",
+    "mai_bench/metrics.py": "63521e1b15868ab890c0647849f84f56e1525f7953044886afb8f25b0d1c22ea",
+    "mai_bench/monitor.py": "b36ea14e5945238b683423cdc8a05eec4ce48804192a3099bdccd7b64dff2117",
+    "mai_bench/production.py": "4e66adc87541ce4f8ef098fe56d0a5ec5b62acd381ba380575893b4e1e9733f9",
+    "mai_bench/provenance.py": "29d3af2e11c260c76904c230fa8a711d039a23716ec7428834f19e748403ab09",
+    "mai_bench/record.py": "2ffafd32e2a748a23c13cc195d3d3794c3eddcb0918bfdf456ae42a8c68f0dbf",
+    "mai_bench/replay.py": "862874e494ebb6bb48120291b11ae14035ab610b2af1c9537c3faec2978427da",
+    "mai_bench/report.py": "74f394864b5c7e6b6acadc9b4504c13233dfaed6cbe2a30038930b986d642d02",
+    "mai_bench/rules.py": "71af138b141e75158b6480e77d0e762d27dd95cc04c48d0bd681bbd0a0124edf",
+    "mai_bench/snapshot.py": "1b0364cc2eaff5dd13d6f63f80c0408fd636559bcee2d9b9e43715d901257613",
+    "tests/conftest.py": "b9231d18112c6306086e512d77cbfb357b0b02118217d462a2da3db4aa8fbb1c",
+    "tests/make_demo.py": "d714efd8f3e5955524179755219c43bfc9d459d08cec013efe56ff00bd94485a",
+    "tests/test_equivalence.py": "a539fea1e184c0c3ddef0b8a86879fd29141b15486214caeb3e1af3dd2dff2f6",
+    "tests/test_metrics_live_safety.py": "11c156fffa4a6dd4b9ea2a129a3c7d0559e91170642bc551a366da84f77f4a76",
+    "tests/test_pipeline.py": "6ab89b637563747255148b98cf24a8f1ed16880d69fa2a8ff0bd52ca1ab17471",
+    "tests/test_production_adapter.py": "d692a647d7feb4fb68b62ee1b56615e5ec2976cec93ac956e538c911b36fb02a",
+    "tests/test_provenance_cadence.py": "e080b0a7880f9ac8e0cb96fc6f58201096d5080a16a77d8b0a82b6d13e1bfd67",
+    "scripts/benchmark_hook_overhead.py": "8960eecd040dea051d6779ac0eac6517692fc5658a9af74a8282ac45f5b66116",
+    "scripts/build_operating_guide.py": "a8a916d8115133f0049032ed9e2df5e523c077da4c7c059507eedd016cbb4394",
+    "scripts/native_runtime_trial.py": "de98a7c588b673e6426c27a00d67683c925fc8f4179b98eea5cfc3516fc6bbbc",
+    "scripts/verify_hook_replay.py": "391985238c378241343d331337c26713a900f28a1b4510a7028bcab1f9d31103"
+  },
+  "model_checkpoints": {
+    "person_model": {
+      "path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\person_model.pt",
+      "sha256": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36"
+    },
+    "pose_model": {
+      "path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\yolov8n-pose.pt",
+      "sha256": "c6fa93dd1ee4a2c18c900a45c1d864a1c6f7aba75d84f91648a30b7fb641d212"
+    }
+  },
+  "datasets": [
+    {
+      "video": "2026-11-30_05-09-09-108640.mp4",
+      "phien": "exploratory-0",
+      "split": "exploratory",
+      "camera_id": "offline-video-0",
+      "roi_file": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\roi.json",
+      "annotations_complete": false,
+      "sha256": "81d7f198fb22243b5d3ed1badde1c33e1a4fe2e5cd3055d4d920245cb30fe54e",
+      "roi_sha256": "1d05b16e469ddc92a8ae7f82d7470035ff0bba8ada422c78bdf93c34de4bfdc8"
+    },
+    {
+      "video": "2026-11-30_08-48-15-550315.mp4",
+      "phien": "exploratory-1",
+      "split": "exploratory",
+      "camera_id": "offline-video-1",
+      "roi_file": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\roi.json",
+      "annotations_complete": false,
+      "sha256": "9665547732771d109d0a5d22172ea3b3838edc8011e4f001749f004bcde139b1",
+      "roi_sha256": "1d05b16e469ddc92a8ae7f82d7470035ff0bba8ada422c78bdf93c34de4bfdc8"
+    },
+    {
+      "video": "drive-download-20261203T100645Z-1-001/2026-11-30_16-54-08-732324.mp4",
+      "phien": "exploratory-2",
+      "split": "exploratory",
+      "camera_id": "offline-video-2",
+      "roi_file": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\roi.json",
+      "annotations_complete": false,
+      "sha256": "1983804a5cbc1db0a437dfdde7a2e6d09ad715ae353562d0f0df965bbdd246b1",
+      "roi_sha256": "1d05b16e469ddc92a8ae7f82d7470035ff0bba8ada422c78bdf93c34de4bfdc8"
+    },
+    {
+      "video": "drive-download-20261203T100645Z-1-001/2026-11-30_16-59-08-732324.mp4",
+      "phien": "exploratory-3",
+      "split": "exploratory",
+      "camera_id": "offline-video-3",
+      "roi_file": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\roi.json",
+      "annotations_complete": false,
+      "sha256": "e61e17453a4749e075616fe2bdf07e0d1264248ce948b4416f93c15b09bb4bc5",
+      "roi_sha256": "1d05b16e469ddc92a8ae7f82d7470035ff0bba8ada422c78bdf93c34de4bfdc8"
+    }
+  ],
+  "config": {
+    "schema_version": 2,
+    "project": {
+      "run_id": "real-unlabelled-legacy-v4",
+      "out_dir": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v4\\runs\\legacy",
+      "data_kind": "UNLABELLED"
+    },
+    "production": {
+      "repo": "..",
+      "expected_commit": "ade038b8da08120b9fc82232a5dec7114429bab8",
+      "baseline_origin": "DECLARED_NOT_OBSERVED",
+      "person_model": "../ai-cam/models/intrusion/person_model.pt",
+      "pose_model": "../ai-cam/models/intrusion/yolov8n-pose.pt",
+      "policy": {
+        "sensitivityProfile": "LEGACY",
+        "riderAware": false,
+        "processingFps": 5
+      },
+      "settings": {
+        "device": "auto",
+        "use_fp16": true,
+        "prefer_tensorrt": false,
+        "processing_fps": 5,
+        "person_conf": 0.35,
+        "pose_keypoint_conf": 0.5,
+        "overlap_threshold": 0.15,
+        "min_inside_frames": 3,
+        "intrusion_dwell_ms": 1000,
+        "event_cooldown_ms": 5000,
+        "roi_exit_frames": 5,
+        "track_lost_frames": 30
+      },
+      "explicit_thresholds": [
+        "person_conf",
+        "overlap_threshold",
+        "min_inside_frames",
+        "intrusion_dwell_ms"
+      ],
+      "deployment_export": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\camera-config-export.json"
+    },
+    "compatibility": {
+      "receipt": "compatibility.json"
+    },
+    "fsm": {
+      "f": 5,
+      "person_conf": 0.35,
+      "tau": 0.15,
+      "N": 3,
+      "Td_ms": 1000,
+      "Tc_ms": 5000,
+      "M": 5,
+      "L": 30
+    },
+    "data": {
+      "videos_dir": "C:\\New_System_Content_Folder\\Videos\\MonitoringAI",
+      "videos_csv": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\videos.csv",
+      "labels_csv": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\labels.csv",
+      "negatives_csv": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\exploratory-v2\\negatives.csv"
+    },
+    "replay": {
+      "mode": "fixed_cadence_offline",
+      "max_seconds": 6
+    },
+    "eval": {
+      "delta_s": 3.0,
+      "bootstrap": 2000,
+      "seed": 2026,
+      "tune": false,
+      "tau_grid": [
+        0.05,
+        0.1,
+        0.15,
+        0.2,
+        0.3
+      ],
+      "td_grid_ms": [
+        300,
+        500,
+        950,
+        1000
+      ],
+      "select": "f1",
+      "max_fa_per_h": 1
+    },
+    "live": {
+      "hook_log_dir": "data/hook_logs",
+      "db_url_env": "<REDACTED>",
+      "inspect_evidence": false,
+      "storage": {
+        "type": "local",
+        "root": "../ai-cam/data/events",
+        "public_prefixes": [],
+        "max_bytes": 10485760
+      },
+      "scale_csv": "data/scale.csv",
+      "clock_offsets": {
+        "status": "NOT MEASURED"
+      }
+    }
+  },
+  "environment": {
+    "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "packages": {
+      "torch": "2.11.0+cu128",
+      "ultralytics": "8.4.142",
+      "opencv-python": "5.0.0.93",
+      "numpy": "2.5.3",
+      "pandas": "2.2.3",
+      "scipy": "1.17.1",
+      "PyYAML": "6.0.3",
+      "psycopg": null,
+      "psycopg2-binary": "2.9.13",
+      "pytest": "9.1.1"
+    },
+    "cuda": {
+      "available": true,
+      "runtime": "12.8",
+      "device": "NVIDIA GeForce RTX 3050 Laptop GPU"
+    }
+  },
+  "clock_offsets": {
+    "status": "NOT MEASURED"
+  },
+  "original_document_verification": {
+    "C:\\Work\\PROJECTS\\viet-bao\\viet-bao\\soft\\Huong_dan_su_dung_mai-bench.docx": {
+      "before": "5578f46d3dcfd656efcee475b63fbaee5cef22d17275b000b5754d81a4f8295d",
+      "after": "5578f46d3dcfd656efcee475b63fbaee5cef22d17275b000b5754d81a4f8295d",
+      "unchanged": true
+    },
+    "C:\\Work\\PROJECTS\\viet-bao\\viet-bao\\ban-version4\\MonitoringAI_ban-thao-4a.docx": {
+      "before": "fd70fb174b7c355104f459e6b5f2766eac7d804c294a81be00f2be860e1480de",
+      "after": "fd70fb174b7c355104f459e6b5f2766eac7d804c294a81be00f2be860e1480de",
+      "unchanged": true
+    },
+    "C:\\Work\\PROJECTS\\viet-bao\\viet-bao\\ban-version4\\MonitoringAI_ban-thao-4b.docx": {
+      "before": "d3d3d73e972223833937e9f0a3d329b283db584043b6ded5756f9086fa2cba8e",
+      "after": "d3d3d73e972223833937e9f0a3d329b283db584043b6ded5756f9086fa2cba8e",
+      "unchanged": true
+    }
+  },
+  "local_camera_export_sha256": "6093e9302394b7646223026ce39cda9f9f60ec83ed1d87cb65d75931aa8d9377",
+  "saved_camera_configuration_scope": "read-only DB export; runtime services unavailable; no verified mapping from supplied clips to database cameras",
+  "provided_toolkit_comparison": [
+    {
+      "path": "mai-bench/config.example.yaml",
+      "provided_sha256": "3899d131afb6faa0ba01c83231e118f1e0c4c4da16ccf745b48cc2e6236e2f91",
+      "base_git_sha256": "3899d131afb6faa0ba01c83231e118f1e0c4c4da16ccf745b48cc2e6236e2f91",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/README.md",
+      "provided_sha256": "e86ecdb10f69eba9f3f1c17eb4053f2362bbc5f0bf828ecc8ae844b35c981189",
+      "base_git_sha256": "edbdc0d078ad5eae11af36412ec03623cdea63d9f5190dfebb511e5faf2e771c",
+      "same_normalized_bytes": false
+    },
+    {
+      "path": "mai-bench/requirements.txt",
+      "provided_sha256": "1edb35b7b77ed6e144e3e1886b667be0b6bff403b8958611891a56afe9927f80",
+      "base_git_sha256": "1edb35b7b77ed6e144e3e1886b667be0b6bff403b8958611891a56afe9927f80",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/check.py",
+      "provided_sha256": "5ff968cb3f036814b67a725eb2cf9581325db9b140d4a739b19bdab451925c87",
+      "base_git_sha256": "5ff968cb3f036814b67a725eb2cf9581325db9b140d4a739b19bdab451925c87",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/common.py",
+      "provided_sha256": "93202562513109fb5d71f8cc551896476b7a88cce17f9ec0091b0d653c31fe5a",
+      "base_git_sha256": "93202562513109fb5d71f8cc551896476b7a88cce17f9ec0091b0d653c31fe5a",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/fsm.py",
+      "provided_sha256": "e10059e4415a2e34a9c88c843296f325074192b7ccaf8bcdfbdf6e781ba7114c",
+      "base_git_sha256": "e10059e4415a2e34a9c88c843296f325074192b7ccaf8bcdfbdf6e781ba7114c",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/hook.py",
+      "provided_sha256": "cec2d116887eacda76fbf98b1d007b56b173a1554e801da570cca17ba31fbf0a",
+      "base_git_sha256": "cec2d116887eacda76fbf98b1d007b56b173a1554e801da570cca17ba31fbf0a",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/label.py",
+      "provided_sha256": "c6767970c3563aa3cc5dc7d962cb609b1d3b61539f35651fa5b550b989d21881",
+      "base_git_sha256": "c6767970c3563aa3cc5dc7d962cb609b1d3b61539f35651fa5b550b989d21881",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/live.py",
+      "provided_sha256": "6d446dbcc7565cdfe31c7e80e78010c484d6eaf736c9a8fce161fa39a02da62f",
+      "base_git_sha256": "6d446dbcc7565cdfe31c7e80e78010c484d6eaf736c9a8fce161fa39a02da62f",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/metrics.py",
+      "provided_sha256": "78ec97357705710834744bb31c32948ac9406c1b3c1ff27091bf80e0d3893692",
+      "base_git_sha256": "78ec97357705710834744bb31c32948ac9406c1b3c1ff27091bf80e0d3893692",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/monitor.py",
+      "provided_sha256": "13449198800987f9f06d441b1b719e892480174af22bc1719f0c7be318c53dc7",
+      "base_git_sha256": "13449198800987f9f06d441b1b719e892480174af22bc1719f0c7be318c53dc7",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/record.py",
+      "provided_sha256": "2fe66d51647208518da396389dc46b267270cc193218021fcc0f06b6c346a7d1",
+      "base_git_sha256": "2fe66d51647208518da396389dc46b267270cc193218021fcc0f06b6c346a7d1",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/replay.py",
+      "provided_sha256": "05c8289b2d97a40db3c70592ba513e384a34e50b5dc388de79f8e8e8ea068f43",
+      "base_git_sha256": "05c8289b2d97a40db3c70592ba513e384a34e50b5dc388de79f8e8e8ea068f43",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/report.py",
+      "provided_sha256": "2864fe9382bdd90fc33a6e87f13fa99ef070eb763891d42dfb1cee4f8ec6d85a",
+      "base_git_sha256": "2864fe9382bdd90fc33a6e87f13fa99ef070eb763891d42dfb1cee4f8ec6d85a",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/rules.py",
+      "provided_sha256": "d6f74acc8c9e27a0afef7b093cd23d965ef8cdc8153ddf385f302f382bd7dd5a",
+      "base_git_sha256": "d6f74acc8c9e27a0afef7b093cd23d965ef8cdc8153ddf385f302f382bd7dd5a",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/snapshot.py",
+      "provided_sha256": "6f50890e39232375b1f2cbb9cf4f0c8a2cb075117dce1178369a5e85b59127ae",
+      "base_git_sha256": "6f50890e39232375b1f2cbb9cf4f0c8a2cb075117dce1178369a5e85b59127ae",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/__init__.py",
+      "provided_sha256": "a58d4a1d122505aba13a4a8c4820a46c13843d971c217ca33335a693c6226f4e",
+      "base_git_sha256": "a58d4a1d122505aba13a4a8c4820a46c13843d971c217ca33335a693c6226f4e",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/mai_bench/__main__.py",
+      "provided_sha256": "181dab2f8f846999858568f25c1198074aeb508b7ba746196782140b681af07c",
+      "base_git_sha256": "181dab2f8f846999858568f25c1198074aeb508b7ba746196782140b681af07c",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/patches/camera_worker.patch",
+      "provided_sha256": "a534bf28cc76b26a119cdbfa1bfc2964af797409a24aa44741204db72709b7bd",
+      "base_git_sha256": "a534bf28cc76b26a119cdbfa1bfc2964af797409a24aa44741204db72709b7bd",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/sim/sim.py",
+      "provided_sha256": "33183e8247d8c68c899f6fb7bb473c64087641bc2748a2843fd73b8fdcc76e89",
+      "base_git_sha256": "33183e8247d8c68c899f6fb7bb473c64087641bc2748a2843fd73b8fdcc76e89",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/sim/vfr.py",
+      "provided_sha256": "85e759a9a759251dd48c363495b10f40ec231056fa3dd134a45382e6eca11612",
+      "base_git_sha256": "85e759a9a759251dd48c363495b10f40ec231056fa3dd134a45382e6eca11612",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/tests/make_demo.py",
+      "provided_sha256": "8f4f17f9c76ef2e99e8aa75811c9465a1bd52094d1a46c95170f73b7fd025c5d",
+      "base_git_sha256": "8f4f17f9c76ef2e99e8aa75811c9465a1bd52094d1a46c95170f73b7fd025c5d",
+      "same_normalized_bytes": true
+    },
+    {
+      "path": "mai-bench/tests/test_equivalence.py",
+      "provided_sha256": "5717975f30e5f71a280587797b806e04dc877e23fc1f07e6cee0520e83b4e0be",
+      "base_git_sha256": "5717975f30e5f71a280587797b806e04dc877e23fc1f07e6cee0520e83b4e0be",
+      "same_normalized_bytes": true
+    }
+  ],
+  "artifacts": {
+    "ai-cam\\data\\mai-bench-audit\\hook-overhead-final.json": "23b0b40bec1cb83fae6e218068a51390285d1fe5d8418818efb9b15777fe0efb",
+    "ai-cam\\data\\mai-bench-audit\\hook-replay-equivalence-final.json": "068960df798e2f1f67f4acec2d8ae44ef8e4e8336f369ea3558b5f40582d4e05",
+    "ai-cam\\data\\mai-bench-audit\\readonly-collector-verification.json": "7f8077476523a5a502a75f6ae65f758dadaa789f77fdb9f0e19385ad69d89f1e",
+    "mai-bench\\docs\\Huong_dan_su_dung_mai-bench_v0.2.0_2026-12-03_rev3.docx": "c87280baf74428f9123379cb4ea30a942a10128873f9164129601b0dcd50e7ef"
+  },
+  "artifact_scope": "Final software, optional-hook and unlabelled replay audit; no real scientific accuracy or field delivery estimates",
+  "git_worktree_patch_sha256": "7a5fe77622558808d7680fe951fc3439c2863f20d3bccaa1db7f90afc0cb33e1",
+  "annotation_files": {
+    "videos_csv": "c7abcf6727658b121fc5f72b3eb7f4a1baa43760fdce234bd6fe270714f331ba",
+    "labels_csv": "0ad6263db04fba94b358ab1190d6a410e9625454628c9600b4d426fbd2f46d89",
+    "negatives_csv": "9691a9ba73051d560ac8610cfbd98a1b11ad80b1ce37420178dba07a45a27177"
+  },
+  "camera_exports": {},
+  "deployment_export": {
+    "path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\mai-bench-audit\\camera-config-export.json",
+    "sha256": "6093e9302394b7646223026ce39cda9f9f60ec83ed1d87cb65d75931aa8d9377",
+    "snapshot": {
+      "origin": "READ_ONLY_DATABASE_EXPORT",
+      "cameras": [
+        {
+          "camera_id": "20d8aee8-92d5-4a2a-bd74-70742e761a09",
+          "is_active": false,
+          "stream_name": "cam_f7099e3fb6cb",
+          "module_enabled": true,
+          "module_code": "INTRUSION",
+          "config": {
+            "roiPolygon": [
+              {
+                "x": 0.0189,
+                "y": 0.0577
+              },
+              {
+                "x": 0.2742,
+                "y": 0.0598
+              },
+              {
+                "x": 0.266,
+                "y": 0.707
+              },
+              {
+                "x": 0.031,
+                "y": 0.7351
+              }
+            ]
+          }
+        },
+        {
+          "camera_id": "53685922-4bd9-41f2-9045-38038a8788c7",
+          "is_active": false,
+          "stream_name": "cam_e5782da088b8",
+          "module_enabled": true,
+          "module_code": "INTRUSION",
+          "config": {
+            "roiPolygon": [
+              {
+                "x": 0.0167,
+                "y": 0.0472
+              },
+              {
+                "x": 0.4286,
+                "y": 0.0599
+              },
+              {
+                "x": 0.4524,
+                "y": 0.8366
+              },
+              {
+                "x": 0.0167,
+                "y": 0.8493
+              }
+            ]
+          }
+        },
+        {
+          "camera_id": "8a0f69ce-11be-4823-a19a-591939220b22",
+          "is_active": true,
+          "stream_name": "cam_a2c2d74eff3a",
+          "module_enabled": true,
+          "module_code": "INTRUSION",
+          "config": {
+            "roiPolygon": [
+              {
+                "x": 0.3348,
+                "y": 0.6744
+              },
+              {
+                "x": 0.923,
+                "y": 0.6933
+              },
+              {
+                "x": 0.8363,
+                "y": 0.4601
+              },
+              {
+                "x": 0.3348,
+                "y": 0.4412
+              }
+            ]
+          }
+        },
+        {
+          "camera_id": "9a799643-7ca3-4630-a925-e0ca234d0968",
+          "is_active": true,
+          "stream_name": "cam_a43ed80b5b81",
+          "module_enabled": true,
+          "module_code": "INTRUSION",
+          "config": {
+            "roiPolygon": [
+              {
+                "x": 0.5142,
+                "y": 0.0955
+              },
+              {
+                "x": 0.9362,
+                "y": 0.1102
+              },
+              {
+                "x": 0.9208,
+                "y": 0.9592
+              },
+              {
+                "x": 0.5155,
+                "y": 0.9488
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "effective_benchmark_settings": {
+    "source_type": "webcam",
+    "webcam_device": 0,
+    "webcam_backend": "dshow",
+    "webcam_width": 1280,
+    "webcam_height": 720,
+    "webcam_fps": 30,
+    "camera_url": null,
+    "rtsp_transport": "tcp",
+    "reconnect_delay": 2.0,
+    "stream_id": "laptop_webcam",
+    "task_name": "license_plate",
+    "processing_fps": 5,
+    "runtime_config_enabled": true,
+    "runtime_config_poll_seconds": 10.0,
+    "vehicle_model_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\vehicle_model.pt",
+    "plate_model_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\plate_model.pt",
+    "vehicle_engine_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\vehicle_model.engine",
+    "plate_engine_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\plate_model.engine",
+    "person_model_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\person_model.pt",
+    "person_engine_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\person_model.engine",
+    "pose_model_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\yolov8n-pose.pt",
+    "pose_engine_path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\models\\intrusion\\yolov8n-pose.engine",
+    "pose_keypoint_conf": 0.5,
+    "trocr_model_dir": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\trocr_vn_plate_final",
+    "prefer_tensorrt": false,
+    "device": "auto",
+    "use_fp16": true,
+    "vehicle_conf": 0.5,
+    "plate_conf": 0.4,
+    "min_plate_length": 6,
+    "max_plate_length": 9,
+    "track_stale_frames": 30,
+    "plate_crop_padding": 2,
+    "min_plate_crop_w": 16,
+    "min_plate_crop_h": 8,
+    "min_plate_aspect": 0.15,
+    "max_plate_aspect": 8.0,
+    "person_conf": 0.35,
+    "overlap_threshold": 0.15,
+    "min_inside_frames": 3,
+    "intrusion_dwell_ms": 1000,
+    "event_cooldown_ms": 5000,
+    "roi_exit_frames": 5,
+    "track_lost_frames": 30,
+    "roi_source": "config",
+    "roi_file": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\roi.json",
+    "roi_polygon_inline": null,
+    "roi_poll_seconds": 5.0,
+    "evidence_interval_seconds": 3.0,
+    "record_postroll_seconds": 5.0,
+    "record_max_seconds": 120.0,
+    "record_enabled": true,
+    "record_source": null,
+    "ffmpeg_bin": "ffmpeg",
+    "storage_mode": "local",
+    "storage_dir": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\data\\events",
+    "minio_endpoint": null,
+    "minio_access_key": "<REDACTED>",
+    "minio_secret_key": "<REDACTED>",
+    "minio_bucket": "events",
+    "minio_secure": false,
+    "aicam_database_url": "<REDACTED_URL>",
+    "db_enabled": true,
+    "monitoring_api_url": null,
+    "monitoring_api_key": "<REDACTED>",
+    "monitoring_camera_id": null,
+    "monitoring_media_base_url": null,
+    "status_enabled": true,
+    "status_host": "127.0.0.1",
+    "status_port": 8090,
+    "preview_jpeg_quality": 80,
+    "log_level": "INFO",
+    "intrusion_profile": "",
+    "intrusion_rider_aware": false,
+    "intrusion_explicit_fields": [
+      "person_conf",
+      "overlap_threshold",
+      "min_inside_frames",
+      "intrusion_dwell_ms"
+    ],
+    "max_frame_age_seconds": 1.0,
+    "intrusion_debug_overlay": true
+  },
+  "tracker": {
+    "path": "C:\\Work\\PROJECTS\\monitoringAI\\ai-cam\\.venv\\Lib\\site-packages\\ultralytics\\cfg\\trackers\\bytetrack.yaml",
+    "sha256": "395701d947a749179dee3e327b1181b730c4ca98e7cac5a2ab05280aae573b8b",
+    "parameters": {
+      "tracker_type": "bytetrack",
+      "track_high_thresh": 0.25,
+      "track_low_thresh": 0.1,
+      "new_track_thresh": 0.25,
+      "track_buffer": 30,
+      "match_thresh": 0.8,
+      "fuse_score": true
+    }
+  },
+  "manifest_id": "f8a32a08b22ccdb0bc5bbdbc18ca6d001887446d36a67b6bd0ca70ab89a793c3"
+}

@@ -71,7 +71,8 @@ def negatives(cfg: dict) -> pd.DataFrame:
 
 
 def det_path(cfg: dict, video: str) -> Path:
-    return out_dir(cfg, "detections") / (Path(video).stem + ".jsonl.gz")
+    import hashlib
+    return out_dir(cfg, "detections") / (Path(video).stem + "-" + hashlib.sha256(video.encode()).hexdigest()[:12] + ".jsonl.gz")
 
 
 def read_jsonl_gz(path: Path) -> Iterator[dict]:

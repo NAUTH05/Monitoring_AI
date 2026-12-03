@@ -1,0 +1,13 @@
+# Observed audit environment, Windows Python 3.12; torch CUDA 12.8 uses its matching wheel source.
+torch==2.11.0+cu128
+ultralytics==8.4.142
+opencv-python==5.0.0.93
+numpy==2.5.3
+pandas==2.2.3
+scipy==1.17.1
+PyYAML==6.0.3
+matplotlib==3.11.1
+scikit-learn==1.6.0
+psutil==7.2.2
+pytest==9.1.1
+psycopg2-binary==2.9.13

@@ -2,7 +2,7 @@
 
 C0  mỗi track_id mới = 1 cảnh báo, bỏ qua ROI
 C1  ROI theo khung: N = 1, T_d = 0 (chỉ còn chống lặp)
-C2  FSM hiện tại (đúng tham số trong cấu hình)
+C2  FSM lịch sử của bản thảo 4b (không phải baseline dev)
 C3  C2 nhưng đặt lại t0 khi trượt ở ENTERING
 C4  C2 với tiêu chí điểm chân thay cho O(B,R)
 C5  C2 với tiêu chí lai: O >= τ và (điểm chân ∈ R hoặc hộp chạm mép dưới ảnh)
@@ -42,9 +42,11 @@ def alerts_for_video(cfg: dict, video: str, roi_file: str, cfg_name: str, repo: 
         prm.min_inside_frames, prm.intrusion_dwell_ms = 1, 0
     if cfg_name == "C3":
         prm.reset_dwell_on_miss = True
-    tracker = repo_tracker(repo, prm) if (repo and cfg_name == "C2" and not override) else Tracker(prm)
+    # Historical C0-C5 retain manuscript-4b behavior, regardless of --repo.
+    tracker = Tracker(prm)
     out, seen = [], set()
     for fr in it:
+        if fr.get('stale') or fr.get('skipped'):continue
         if cfg_name == "C0":
             for tid, *_ in fr["tr"]:
                 if tid not in seen:
@@ -56,9 +58,30 @@ def alerts_for_video(cfg: dict, video: str, roi_file: str, cfg_name: str, repo: 
             if c is None:
                 continue
             obs[int(tid)] = _inside(cfg_name, roi, c, prm.overlap_threshold)
-        for tid in tracker.tick(fr["k"] + 1, fr["t"] * 1000.0, obs):
+        for tid in tracker.tick(fr["k"] + 1, fr.get('fsm_observed_ms',fr['t']*1000.), obs):
             out.append((video, cfg_name, fr["t"], tid))
     return out
+
+
+def production_alerts(cfg, video, row):
+    from .production import ProductionAdapter
+    from .provenance import verify_cache
+    verify_cache(cfg,row)
+    it=read_jsonl_gz(det_path(cfg,video)); meta=next(it)["meta"]
+    if meta.get("schema_version") != 2:
+        raise ValueError("Deployed replay needs v2 classes/keypoints/timestamps; old bbox caches are insufficient")
+    adapter=ProductionAdapter(cfg,load_roi_json(str(p(cfg,row["roi_file"]))),meta["w"],meta["h"],meta["class_names"],row)
+    if adapter.effective_config != meta["effective_config"]:
+        raise ValueError("Policy changed after inference; create another replay run")
+    output=[]
+    for packet in it:
+        decision=adapter.process(packet)
+        if 'production_result' in packet and decision!=packet['production_result']:
+            raise ValueError('Full task decisions differ from cached native replay output')
+        if decision is not None:
+            for det in decision["new_violations"]:
+                output.append((video,"DEV_DECLARED",packet["t"],det["trackId"]))
+    return output
 
 
 def flags_for_video(cfg: dict, video: str, roi_file: str) -> pd.DataFrame:
@@ -68,6 +91,7 @@ def flags_for_video(cfg: dict, video: str, roi_file: str) -> pd.DataFrame:
     tau = cfg["fsm"]["tau"]
     rows = []
     for fr in it:
+        if fr.get('stale') or fr.get('skipped'):continue
         for tid, x1, y1, x2, y2, _c in fr["tr"]:
             c = roi.clamp((x1, y1, x2, y2))
             if c is None:
@@ -78,17 +102,25 @@ def flags_for_video(cfg: dict, video: str, roi_file: str) -> pd.DataFrame:
 
 
 def run(cfg: dict, repo: Optional[str] = None, configs=None) -> None:
+    from .provenance import write_manifest,verify_cache
+    write_manifest(cfg,"rules")
     configs = configs or CONFIGS
     vids = videos(cfg)
+    for row in vids.to_dict('records'):verify_cache(cfg,row)
     adir = out_dir(cfg, "alerts"); fdir = out_dir(cfg, "flags")
     for c in configs:
         rows = []
         for _, v in vids.iterrows():
             if not det_path(cfg, v.video).exists():
-                print(f"[cảnh báo] thiếu detections cho {v.video} – chạy 'replay' trước"); continue
+                raise FileNotFoundError(f'Missing detections for {v.video}; replay before rule evaluation')
             rows += alerts_for_video(cfg, v.video, v.roi_file, c, repo=repo)
         pd.DataFrame(rows, columns=["video", "config", "t_alert_s", "track_id"]).to_csv(adir / f"{c}.csv", index=False)
         print(f"[rules] {c}: {len(rows)} cảnh báo")
+    if cfg.get("production",{}).get("policy") is not None:
+        deployed=[]
+        for row in vids.to_dict("records"):
+            deployed+=production_alerts(cfg,row["video"],row)
+        pd.DataFrame(deployed,columns=["video","config","t_alert_s","track_id"]).to_csv(adir/"DEV_DECLARED.csv",index=False)
     for _, v in vids.iterrows():
         if det_path(cfg, v.video).exists():
             flags_for_video(cfg, v.video, v.roi_file).to_csv(fdir / (Path(v.video).stem + ".csv.gz"), index=False)

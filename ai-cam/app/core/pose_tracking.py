@@ -4,6 +4,8 @@ from __future__ import annotations
 
 class PoseTrackingSession:
     def __init__(self, model) -> None:
+        import os
+        self._benchmark_enabled=os.getenv("MAI_BENCH_ENABLED","").lower()=="true"
         from ultralytics.trackers.byte_tracker import BYTETracker
         from ultralytics.utils import IterableSimpleNamespace, YAML
         from ultralytics.utils.checks import check_yaml
@@ -43,8 +45,10 @@ class PoseTrackingSession:
                 selected.update(boxes=tracks[:, :-1])
                 outputs.append(selected)
         if not outputs:
+            if self._benchmark_enabled:self.benchmark_result=result[:0]
             return result[:0]
         combined = outputs[0]
         if len(outputs) > 1:
             combined.update(boxes=np.concatenate([o.boxes.data for o in outputs]))
+        if self._benchmark_enabled:self.benchmark_result=combined
         return combined

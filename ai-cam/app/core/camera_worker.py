@@ -29,6 +29,7 @@ from ..tasks.factory import create_task
 from ..tasks.intrusion.geometry import normalize_polygon
 from .capture import CaptureThread
 from .frame_buffer import LatestFrame
+from .benchmark import create_logger, record_frame
 
 
 class CameraWorker:
@@ -74,6 +75,8 @@ class CameraWorker:
         self._session: Optional[EvidenceSession] = None
         self._identity = runtime.identity()
         self._started_at = time.time()
+        self._bench=create_logger(self.camera_id,self.logger)
+        self._bench_sample={}
 
         self.processed_frames = 0
         self.events_written = 0
@@ -120,6 +123,7 @@ class CameraWorker:
             except Exception:
                 pass
         self.logger.info("Camera worker stopped | id=%s", self.camera_id)
+        if self._bench is not None:self._bench.close()
         return not self.capture.is_alive()
 
     # ── per-frame ─────────────────────────────────────────────────────────
@@ -130,7 +134,11 @@ class CameraWorker:
         if getattr(self, "_stopped", False):
             return
         self._last_process_at = now
-        frame, captured_at, seq = self.buffer.sample()
+        if getattr(self,"_bench",None) is not None:
+            frame,capture_epoch,captured_at,seq=self.buffer.sample_details()
+            self._bench_sample={"capture_epoch_s":capture_epoch,"capture_monotonic_s":captured_at,"seq":seq}
+        else:
+            frame, captured_at, seq = self.buffer.sample()
         if frame is None or seq == self._last_processed_seq:
             return
         self.skipped_frames += max(0, seq - max(0, self._last_processed_seq) - 1)
@@ -138,10 +146,14 @@ class CameraWorker:
         self.frame_age_ms = max(0., (time.monotonic() - captured_at)*1000)
         if self.frame_age_ms > 1000 * getattr(self.settings, "max_frame_age_seconds", 1.):
             self.stale_frames += 1
+            if getattr(self,"_bench",None) is not None:
+                self._bench.put({"type":"frame_drop","tw":time.time(),"reason":"STALE_FRAME",**self._bench_sample})
             return
         self._process_frame(frame, captured_at)
 
     def _process_frame(self, frame: np.ndarray, captured_at=None) -> None:
+        bench_start_epoch=time.time() if getattr(self,"_bench",None) is not None else None
+        bench_start_monotonic=time.monotonic() if getattr(self,"_bench",None) is not None else None
         started = time.perf_counter()
         try:
             result = self.task.process(frame, context={"observed_at_ms": (captured_at if captured_at is not None else time.monotonic())*1000})
@@ -149,6 +161,9 @@ class CameraWorker:
             self.last_error = str(exc)
             self.logger.exception("Task processing failed (%s): %s", self.name, exc)
             return
+
+        bench_task_end=time.time() if getattr(self,"_bench",None) is not None else None
+        bench_task_ms=(time.perf_counter()-started)*1000 if getattr(self,"_bench",None) is not None else None
 
         self.processed_frames += 1
         self._process_times.append(time.monotonic())
@@ -161,16 +176,33 @@ class CameraWorker:
             self.active_tracks = 0
 
         annotated = None
+        bench_annotation_start=time.perf_counter() if getattr(self,"_bench",None) is not None else None
+        annotation_ms=encoding_ms=None
         try:
             annotated = self.task.annotate(frame, result)
+            if bench_annotation_start is not None:
+                annotation_ms=(time.perf_counter()-bench_annotation_start)*1000
+                bench_encode_start=time.perf_counter()
             self._preview_jpeg = encode_jpeg(annotated, self.settings.preview_jpeg_quality)
+            if bench_annotation_start is not None:encoding_ms=(time.perf_counter()-bench_encode_start)*1000
             self._preview_ts = time.time()
             self._preview_times.append(time.monotonic())
         except Exception as exc:
             self.logger.debug("Preview encoding failed (%s): %s", self.name, exc)
 
         if self.task.is_event(result):
+            if getattr(self,"_bench",None) is not None:self._bench_confirmed_epoch=bench_task_end
             self._emit_event(result, frame, annotated)
+
+        if getattr(self,"_bench",None) is not None:
+            record_frame(self._bench,self.task,self.logger,tw=time.time(),
+                         processing_started_epoch_s=bench_start_epoch,processing_ended_epoch_s=bench_task_end,
+                         processing_started_monotonic_s=bench_start_monotonic,
+                         ti=bench_task_ms,annotation_ms=annotation_ms,encoding_ms=encoding_ms,
+                         fsm_observed_ms=captured_at*1000 if captured_at is not None else None,
+                         target_fps=self.processing_fps,frame_age_ms=self.frame_age_ms,
+                         skipped_frames=self.skipped_frames,stale_frames=self.stale_frames,
+                         width=frame.shape[1],height=frame.shape[0],result=result,**self._bench_sample)
 
         if self._session is not None:
             try:
@@ -225,6 +257,11 @@ class CameraWorker:
             event_time=event_time,
             camera_id=self.camera_id,
         )
+
+        if getattr(self,"_bench",None) is not None:
+            self._bench.event(event_id,backend_event_id,event_time,
+                              confirmed_epoch_s=getattr(self,"_bench_confirmed_epoch",None),
+                              backend_response_epoch_s=time.time())
 
         if getattr(self.task, "supports_evidence_session", False) and annotated is not None:
             if self._session is not None:
@@ -316,6 +353,7 @@ class CameraWorker:
                 round(time.time() - self._preview_ts, 1) if self._preview_ts else None
             ),
             "last_error": self.last_error,
+            "benchmark":self._bench.describe() if getattr(self,"_bench",None) is not None else None,
             "source_fps": getattr(self.source, "source_fps", None),
             "capture_fps": rate(self.capture.capture_times),
             "processing_fps_target": self.processing_fps,
