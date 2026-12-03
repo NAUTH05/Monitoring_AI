@@ -246,6 +246,7 @@ def main() -> int:
     registry.load()
     provider = SimpleNamespace(current=lambda: roi, describe=lambda: {"source": "cli"}) if roi else None
     task = IntrusionTask(registry, settings, __import__("logging").getLogger("eval"), roi_provider=provider)
+    task.configure({"sensitivityProfile": "NORMAL"})
     task.load()
 
     save_out = Path(args.save_out).resolve() if args.save_out else None

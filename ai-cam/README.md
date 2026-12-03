@@ -121,7 +121,7 @@ Key settings (see `.env.example` for the full list and explanations):
 | `WEBCAM_DEVICE` | `0` | webcam index (verify with `scripts/list_cameras.py`) |
 | `CAMERA_URL` | – | RTSP URL for `rtsp`/`go2rtc` modes |
 | `STREAM_ID` | `laptop_webcam` | written to `aicam.events.stream_id` |
-| `AI_PROCESSING_FPS` | `5` | inference rate (preview keeps camera FPS) |
+| `AI_PROCESSING_FPS` | `5` | target inference cap; AI preview refreshes on processed frames; recording copies source FPS |
 | `AI_DEVICE` | `auto` | `auto` \| `cuda` \| `cpu` |
 | `AI_CAM_STORAGE_MODE` | `local` | `local` \| `minio` |
 | `AICAM_DATABASE_URL` | `.../aicam` | AI-Cam event database |
@@ -147,7 +147,7 @@ from extremely small/malformed plate crops.
 |---|---|---|
 | `PERSON_CONF_THRESH` | `0.35` | person detection confidence |
 | `POSE_KEYPOINT_CONF` | `0.5` | minimum confidence for a knee/ankle ROI contact |
-| `INTRUSION_OVERLAP_THRESHOLD` | `0.15` | legacy bbox benchmark only; ignored by live intrusion |
+| `INTRUSION_OVERLAP_THRESHOLD` | `0.15` | bbox/rider overlap; diagnostic only for unspecified/legacy pose policy |
 | `INTRUSION_MIN_INSIDE_FRAMES` | `3` | debounce: consecutive inside frames before confirming |
 | `INTRUSION_DWELL_MS` | `1000` | minimum dwell inside the ROI (ms) |
 | `INTRUSION_EVENT_COOLDOWN_MS` | `5000` | min time between events for the SAME track |
@@ -156,13 +156,89 @@ from extremely small/malformed plate crops.
 | `AI_ROI_SOURCE` | `config` | `config` = poll backend ai-config; `static` = offline file/inline |
 | `AI_ROI_POLL_SECONDS` | `5` | ROI re-read interval (live ROI edit, no model restart) |
 
-Live intrusion requires a confident knee or ankle on/inside the ROI polygon,
-including its boundary. Bbox overlap remains diagnostic only. Missing joints
-never fall back to bbox estimates. Existing debounce/dwell/cooldown still apply.
+With no sensitivity profile, intrusion keeps the knee/ankle contact policy,
+including its boundary. NORMAL/HIGH/CUSTOM opt into bbox overlap and can use
+the rider association path below. Existing normalized polygons and non-convex
+ROI caching are unchanged.
+
+### Rider and fast-entry profiles (opt in)
+
+Merge these fields into the camera's existing INTRUSION `CameraModule.config`;
+preserve its `roiPolygon` and other configuration fields. The existing Admin/
+Manager endpoint is `PATCH /api/modules/camera/:cameraId/:moduleId/config`
+with body `{ "config": { ...completeMergedConfig } }`. No new UI is required.
+
+```json
+{
+  "sensitivityProfile": "HIGH",
+  "riderAware": true,
+  "processingFps": 8,
+  "personConfidence": 0.28,
+  "roiOverlapThreshold": 0.10,
+  "minInsideFrames": 2,
+  "dwellMs": 300,
+  "fastEntry": true,
+  "fastDwellMs": 200,
+  "fastMinConfidence": 0.60,
+  "motionEntry": true,
+  "debugOverlay": true
+}
+```
+
+No profile keeps the previous pose policy and 5 FPS default. NORMAL uses bbox
+overlap with existing thresholds; CUSTOM uses bbox overlap with explicit
+overrides. HIGH suggests .28 confidence, .10 overlap, two observations, 300ms
+dwell, and enables fast/motion entry. Explicit threshold environment variables
+and per-camera fields win over suggestions. FPS is never increased by a profile
+alone; `processingFps` overrides the global cap for this camera only (0.1–30).
+These are measured starting settings, not validated accuracy defaults.
+
+Rider mode runs **one detector** at `PERSON_MODEL_PATH`, choosing person,
+motorcycle and bicycle classes from checkpoint metadata. The local checkpoint
+has all three; a single-class checkpoint falls back to person-only behavior
+with a diagnostic warning. Pose is not run in parallel for this policy. Weights
+are read only, shared across cameras and loaded lazily. Models already loaded
+stay cached until service shutdown; switching profiles can retain both families.
+
+Rider association requires repeated seated geometry and matching observed
+movement. Its `associationScore` is a motion-agreement score, not a calibrated
+probability. Only an observed human with a verified pair can use the conservative
+central vehicle footprint for ROI entry. Vehicle-only alerts are not implemented.
+Two strong inside observations spanning 200ms can bypass the normal dwell.
+Weaker observations keep normal confirmation. HIGH also requires recent entry
+motion (at least 4px or 10% of person height and 70% directional consistency),
+which suppresses stationary scene detections. Confirmed people may stop moving
+without ending their episode. This gate can miss a person first seen stationary;
+use the legacy policy or explicitly disable `motionEntry` for that use case.
+
+Short gaps preserve episode state but never add observations. ID recovery is
+limited to two missed processed frames and the policy's time limit (600ms in
+HIGH), with unambiguous bbox consistency. Occluded verified riders appear as
+`HUMAN_OCCLUDED` in status and cannot create events while invisible. There is
+no extrapolation across an entirely unsampled ROI. Boundary-only bbox contact
+without positive area does not confirm an intrusion.
+
+Runtime config HTTP polling runs in one background thread at the configured
+monotonic interval, retains the last valid configuration during outages, and
+applies updates on the inference thread. Normal update latency is poll interval
+plus request/inference latency. The scheduler rotates camera priority, keeps
+one inference active, consumes the newest capture slot, and discards frames
+older than `AI_MAX_FRAME_AGE_SECONDS` (default 1). Model loading and existing
+event/evidence HTTP work can still delay that thread.
+
+`/status` includes source/capture/target/actual/preview FPS, skipped/stale frames,
+local frame age, task p50/p95 latency, capture read latency, model memory,
+YOLO stage timings, rider/ROI counts and rejection reasons. Capture read time
+includes blocking for the next source frame; local frame age cannot measure
+latency already inside the camera/network decoder. Recording FPS is null when
+unmeasured; RTSP evidence still uses the original stream copy.
+
+See [the implementation and validation report](../docs/intrusion-rider-validation.md)
+for real replay results, limitations, modified files and repeatable commands.
 
 ### Intrusion pose model
 
-The live task now requires a **COCO pose checkpoint with 17 keypoints**.
+The unspecified/legacy policy requires a **COCO pose checkpoint with 17 keypoints**.
 `person_model.pt` detects boxes only and cannot implement this contact rule.
 From the `ai-cam/` directory, download the public checkpoint once:
 
@@ -491,7 +567,7 @@ PERSON_MODEL_PATH=models/intrusion/person_model.pt
 
 ### 9. Use with the intrusion runtime
 
-Use this checkpoint with the legacy benchmark scripts. Live AI-Cam uses the pose checkpoint above. See
+Use this checkpoint with bbox/rider profiles or the standalone benchmark scripts. See
 [`../README.md`](../README.md) → *Intrusion Detection Development* for the ROI and
 event flow (`AI_TASK_NAME=intrusion`).
 

@@ -14,6 +14,8 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+import math
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -62,6 +64,7 @@ class CameraWorker:
             settings, registry, logger,
             roi_provider=roi_provider, task_name=self.task_name,
         )
+        self._apply_policy()
         self.task.load()
 
         self._preview_jpeg: Optional[bytes] = None
@@ -78,6 +81,12 @@ class CameraWorker:
         self.last_event_type: Optional[str] = None
         self.last_error: Optional[str] = None
         self.active_tracks = 0
+        self._process_times = deque(maxlen=256)
+        self._preview_times = deque(maxlen=256)
+        self._inference_ms = deque(maxlen=256)
+        self.skipped_frames = 0
+        self.stale_frames = 0
+        self.frame_age_ms = None
 
         # Apply the initial ROI from the runtime config.
         self._apply_roi()
@@ -121,21 +130,30 @@ class CameraWorker:
         if getattr(self, "_stopped", False):
             return
         self._last_process_at = now
-        frame, _ts, seq = self.buffer.get()
+        frame, captured_at, seq = self.buffer.sample()
         if frame is None or seq == self._last_processed_seq:
             return
+        self.skipped_frames += max(0, seq - max(0, self._last_processed_seq) - 1)
         self._last_processed_seq = seq
-        self._process_frame(frame)
+        self.frame_age_ms = max(0., (time.monotonic() - captured_at)*1000)
+        if self.frame_age_ms > 1000 * getattr(self.settings, "max_frame_age_seconds", 1.):
+            self.stale_frames += 1
+            return
+        self._process_frame(frame, captured_at)
 
-    def _process_frame(self, frame: np.ndarray) -> None:
+    def _process_frame(self, frame: np.ndarray, captured_at=None) -> None:
+        started = time.perf_counter()
         try:
-            result = self.task.process(frame)
+            result = self.task.process(frame, context={"observed_at_ms": (captured_at if captured_at is not None else time.monotonic())*1000})
         except Exception as exc:
             self.last_error = str(exc)
             self.logger.exception("Task processing failed (%s): %s", self.name, exc)
             return
 
         self.processed_frames += 1
+        self._process_times.append(time.monotonic())
+        self._inference_ms.append((time.perf_counter()-started)*1000)
+        self.last_error = None
         self.last_detection_count = int(result.get("count", 0))
         try:
             self.active_tracks = int(self.task.status_extra().get("active_tracks", 0))
@@ -147,6 +165,7 @@ class CameraWorker:
             annotated = self.task.annotate(frame, result)
             self._preview_jpeg = encode_jpeg(annotated, self.settings.preview_jpeg_quality)
             self._preview_ts = time.time()
+            self._preview_times.append(time.monotonic())
         except Exception as exc:
             self.logger.debug("Preview encoding failed (%s): %s", self.name, exc)
 
@@ -208,6 +227,8 @@ class CameraWorker:
         )
 
         if getattr(self.task, "supports_evidence_session", False) and annotated is not None:
+            if self._session is not None:
+                self._session.finish()
             self._session = EvidenceSession(
                 self.settings,
                 self.storage,
@@ -232,9 +253,24 @@ class CameraWorker:
     def update_runtime(self, runtime) -> None:
         """Apply a live config change (ROI). Source changes are handled by the
         manager (it restarts the worker) because they need a new capture thread."""
+        previous = self.runtime
         self.runtime = runtime
+        try:
+            self._apply_policy()
+        except Exception:
+            self.runtime = previous
+            raise
         self._identity = runtime.identity()
         self._apply_roi()
+
+    def _apply_policy(self) -> None:
+        options = self.runtime.intrusion_options() if self.task_name == "intrusion" else {}
+        fps = float(options.get("processingFps", self.settings.processing_fps))
+        if not math.isfinite(fps) or not .1 <= fps <= 30:
+            raise ValueError("processingFps must be between 0.1 and 30")
+        if hasattr(self.task, "configure"):
+            self.task.configure(options)
+        self.processing_fps = fps
 
     def _apply_roi(self) -> None:
         if self.roi_provider is None or not hasattr(self.roi_provider, "set"):
@@ -251,6 +287,14 @@ class CameraWorker:
         return self._preview_jpeg
 
     def status(self) -> dict:
+        def rate(samples):
+            samples = list(samples)
+            if len(samples) < 2 or time.monotonic() - samples[-1] > 2:
+                return 0.
+            return round((len(samples)-1)/(samples[-1]-samples[0]), 2) if samples[-1] > samples[0] else 0.
+        def percentiles(samples):
+            return {"p50": round(float(np.percentile(list(samples), 50)), 2),
+                    "p95": round(float(np.percentile(list(samples), 95)), 2)} if samples else None
         status = {
             "camera_id": self.camera_id,
             "name": self.name,
@@ -272,6 +316,17 @@ class CameraWorker:
                 round(time.time() - self._preview_ts, 1) if self._preview_ts else None
             ),
             "last_error": self.last_error,
+            "source_fps": getattr(self.source, "source_fps", None),
+            "capture_fps": rate(self.capture.capture_times),
+            "processing_fps_target": self.processing_fps,
+            "processing_fps_actual": rate(self._process_times),
+            "preview_fps": rate(self._preview_times),
+            "recording_fps": None,  # stream-copy recorder; not measured here
+            "frame_age_ms": self.frame_age_ms,
+            "skipped_frames": self.skipped_frames,
+            "stale_frames": self.stale_frames,
+            "inference_latency_ms": percentiles(self._inference_ms),
+            "decode_read_latency_ms": percentiles(self.capture.read_latencies_ms),
         }
         try:
             status.update(self.task.status_extra())

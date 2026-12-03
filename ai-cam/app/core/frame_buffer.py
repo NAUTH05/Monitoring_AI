@@ -8,6 +8,7 @@ building up latency.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Optional, Tuple
 
 import numpy as np
@@ -19,13 +20,20 @@ class LatestFrame:
         self._frame: Optional[np.ndarray] = None
         self._timestamp: float = 0.0
         self._sequence: int = 0
+        self._monotonic_timestamp = 0.0
 
     def set(self, frame: np.ndarray, timestamp: float) -> None:
         with self._lock:
             self._frame = frame
             self._timestamp = timestamp
+            self._monotonic_timestamp = time.monotonic()
             self._sequence += 1
 
     def get(self) -> Tuple[Optional[np.ndarray], float, int]:
         with self._lock:
             return self._frame, self._timestamp, self._sequence
+
+    def sample(self):
+        """Acquisition time on the same monotonic clock as inference scheduling."""
+        with self._lock:
+            return self._frame, self._monotonic_timestamp, self._sequence

@@ -59,3 +59,26 @@ def test_adding_camera_does_not_reuse_ids_in_existing_camera():
     ids = tracked.boxes.id.tolist()
     assert len(ids) == len(set(ids)) == 3
     assert first_ids < set(ids)
+
+
+def test_person_cannot_inherit_overlapping_vehicle_identity():
+    frame = np.zeros((480,640,3), np.uint8)
+    vehicle = [50,100,150,400,.9,3]
+    person = [50,100,150,400,.9,0]
+    model = SimpleNamespace(predict=lambda *_a, **_k: [result([vehicle], [100])])
+    session = PoseTrackingSession(model)
+    vehicle_id = session.track(frame).boxes.id[0]
+    model.predict = lambda *_a, **_k: [result([person], [100])]
+    tracked = session.track(frame)
+    assert tracked.boxes.cls[0] == 0 and tracked.boxes.id[0] != vehicle_id
+
+
+def test_mixed_class_output_preserves_every_detection():
+    frame = np.zeros((480,640,3), np.uint8)
+    # Detection models have no keypoints; pose mode remains person-only.
+    model = SimpleNamespace(predict=lambda *_a, **_k: [Results(frame, path="x", names={0:"person",3:"motorcycle"},
+        boxes=np.asarray([[10,10,80,100,.9,0],[10,50,100,160,.9,3]], np.float32))])
+    a, b = PoseTrackingSession(model), PoseTrackingSession(model)
+    assert set(a.track(frame).boxes.cls) == {0,3}
+    assert set(b.track(frame).boxes.cls) == {0,3}
+    assert a._class_trackers[0] is not b._class_trackers[0]

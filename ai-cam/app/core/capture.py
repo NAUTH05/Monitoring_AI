@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 
 from ..sources.base import FrameSource
 from .frame_buffer import LatestFrame
@@ -34,6 +35,8 @@ class CaptureThread(threading.Thread):
         self.read_failures = 0
         self.reconnects = 0
         self._ever_opened = False
+        self.read_latencies_ms = deque(maxlen=256)
+        self.capture_times = deque(maxlen=256)
 
     def run(self) -> None:
         while not self._stop_event.is_set():
@@ -45,7 +48,9 @@ class CaptureThread(threading.Thread):
                     self.reconnects += 1
                 self._ever_opened = True
 
+            read_start = time.perf_counter()
             frame = self.source.read()
+            self.read_latencies_ms.append((time.perf_counter()-read_start)*1000)
             if frame is None:
                 self.read_failures += 1
                 if self.read_failures >= self.max_read_failures:
@@ -62,6 +67,7 @@ class CaptureThread(threading.Thread):
 
             self.read_failures = 0
             self.frames_captured += 1
+            self.capture_times.append(time.monotonic())
             self.buffer.set(frame, time.time())
 
         self.source.close()

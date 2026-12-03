@@ -133,7 +133,7 @@ class Settings:
 
     # ── Intrusion (person + ROI) ──────────────────────────────────────────
     person_conf: float
-    #: Legacy benchmark threshold; live intrusion uses pose keypoints.
+    #: Bbox/rider policies; default legacy intrusion uses pose keypoints.
     overlap_threshold: float
     min_inside_frames: int
     intrusion_dwell_ms: int
@@ -180,6 +180,11 @@ class Settings:
     status_port: int
     preview_jpeg_quality: int
     log_level: str
+    intrusion_profile: str = ""
+    intrusion_rider_aware: bool = False
+    intrusion_explicit_fields: tuple = ()
+    max_frame_age_seconds: float = 1.0
+    intrusion_debug_overlay: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -197,7 +202,15 @@ class Settings:
             reconnect_delay=_env_float("CAMERA_RECONNECT_DELAY", 2.0),
             stream_id=(_env("STREAM_ID", "laptop_webcam") or "laptop_webcam").strip(),
             task_name=(_env("AI_TASK_NAME", "license_plate") or "license_plate").strip(),
-            processing_fps=_env_float("AI_PROCESSING_FPS", 5.0),
+            processing_fps=min(30.0, max(0.1, _env_float("AI_PROCESSING_FPS", 5.0))),
+            max_frame_age_seconds=max(.1, _env_float("AI_MAX_FRAME_AGE_SECONDS", 1.0)),
+            intrusion_profile=_env("INTRUSION_SENSITIVITY_PROFILE", "") or "",
+            intrusion_rider_aware=_env_bool("INTRUSION_RIDER_AWARE", False),
+            intrusion_debug_overlay=_env_bool("INTRUSION_DEBUG_OVERLAY", True),
+            intrusion_explicit_fields=tuple(attr for attr, env in {
+                "person_conf": "PERSON_CONF_THRESH", "overlap_threshold": "INTRUSION_OVERLAP_THRESHOLD",
+                "min_inside_frames": "INTRUSION_MIN_INSIDE_FRAMES", "intrusion_dwell_ms": "INTRUSION_DWELL_MS"
+            }.items() if env in os.environ),
             runtime_config_enabled=_env_bool("AI_RUNTIME_CONFIG", True),
             runtime_config_poll_seconds=_env_float("AI_RUNTIME_CONFIG_POLL_SECONDS", 10.0),
             vehicle_model_path=_env_path("VEHICLE_MODEL_PATH", "vehicle_model.pt"),

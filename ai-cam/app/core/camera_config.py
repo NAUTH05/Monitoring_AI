@@ -39,6 +39,10 @@ class CameraRuntimeConfig:
 
     # ── derived ───────────────────────────────────────────────────────────
     @property
+    def has_enabled_task(self) -> bool:
+        return any(m.enabled and m.code.upper() in (_INTRUSION_CODES | _PLATE_CODES) for m in self.modules)
+
+    @property
     def task_name(self) -> str:
         """Which AI task to run, from the enabled modules (intrusion wins)."""
         codes = {m.code.upper() for m in self.modules if m.enabled}
@@ -57,6 +61,12 @@ class CameraRuntimeConfig:
             if m.code.upper() == "INTRUSION" and m.enabled:
                 return (m.config or {}).get("roiPolygon")
         return None
+
+    def intrusion_options(self) -> dict:
+        for m in self.modules:
+            if m.code.upper() == "INTRUSION" and m.enabled:
+                return dict(m.config or {})
+        return {}
 
     def identity(self) -> str:
         """Fingerprint of the RESTART-worthy settings (source + task).

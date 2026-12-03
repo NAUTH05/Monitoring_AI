@@ -19,14 +19,32 @@ class PoseTrackingSession:
                 pass
 
         self.tracker = CameraByteTracker(args)
+        self._tracker_class = CameraByteTracker
+        self._args = args
+        self._class_trackers = {}
+        self.last_diagnostics = {}
 
     def track(self, frame, **kwargs):
         result = self.model.predict(frame, **kwargs)[0].cpu().numpy()
-        tracks = self.tracker.update(result.boxes, frame)
-        if len(tracks) == 0:
+        import numpy as np
+        self.last_diagnostics = {"yolo_detections": len(result.boxes), "yolo_speed_ms": dict(result.speed)}
+        # ByteTrack matching is class-agnostic. Keep person and vehicle histories
+        # separate so an overlapping motorcycle can never inherit a person ID.
+        classes = result.boxes.cls.astype(int)
+        for cls in set(classes.tolist()):
+            if cls not in self._class_trackers:
+                self._class_trackers[cls] = self.tracker if not self._class_trackers else self._tracker_class(self._args)
+        outputs = []
+        for cls, tracker in self._class_trackers.items():
+            indices = np.flatnonzero(classes == cls)
+            tracks = tracker.update(result.boxes[indices], frame)
+            if len(tracks):
+                selected = result[indices[tracks[:, -1].astype(int)]]
+                selected.update(boxes=tracks[:, :-1])
+                outputs.append(selected)
+        if not outputs:
             return result[:0]
-        # The final ByteTrack column identifies the original detection, so pose
-        # keypoints stay aligned even when tracks are reordered or filtered.
-        result = result[tracks[:, -1].astype(int)]
-        result.update(boxes=tracks[:, :-1])
-        return result
+        combined = outputs[0]
+        if len(outputs) > 1:
+            combined.update(boxes=np.concatenate([o.boxes.data for o in outputs]))
+        return combined

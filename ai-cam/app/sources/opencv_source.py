@@ -48,6 +48,7 @@ class OpenCvSource(FrameSource):
         self.fps = fps
         self.rtsp_transport = rtsp_transport
         self._cap: Optional[cv2.VideoCapture] = None
+        self.source_fps = None
 
     def open(self) -> bool:
         if self.kind == "webcam":
@@ -70,6 +71,7 @@ class OpenCvSource(FrameSource):
             self._opened = False
             return False
         self._cap = cap
+        self.source_fps = float(cap.get(cv2.CAP_PROP_FPS)) or None
         self._opened = True
         self.logger.info(
             "Webcam opened: device=%s backend=%s target=%dx%d@%d",
@@ -93,6 +95,7 @@ class OpenCvSource(FrameSource):
             self._opened = False
             return False
         self._cap = cap
+        self.source_fps = float(cap.get(cv2.CAP_PROP_FPS)) or None
         self._opened = True
         self.logger.info("Stream opened: %s (transport=%s)", self.url, self.rtsp_transport)
         return True
@@ -119,4 +122,4 @@ class OpenCvSource(FrameSource):
             target = f"webcam:{self.device}"
         else:
             target = self.url
-        return {"kind": self.kind, "target": target, "backend": self.backend}
+        return {"kind": self.kind, "target": target, "backend": self.backend, "source_fps": self.source_fps}

@@ -55,6 +55,7 @@ class LicensePlateTask(BaseTask):
 
     # ── lifecycle ─────────────────────────────────────────────────────────
     def load(self) -> None:
+        self._vehicle_session = self.registry.new_vehicle_session()
         if self.registry.vehicle_model is None:
             raise RuntimeError("Vehicle model is not loaded")
         if self.registry.plate_model is None:
@@ -82,9 +83,9 @@ class LicensePlateTask(BaseTask):
         predict_kwargs = self.registry.yolo_predict_kwargs()
 
         try:
-            results = self.registry.vehicle_model.track(
-                frame, persist=True, tracker="bytetrack.yaml", **predict_kwargs
-            )[0]
+            # Match Ultralytics .track()'s low-confidence detection input for
+            # ByteTrack recovery; the existing vehicle_conf filter still gates OCR.
+            results = self._vehicle_session.track(frame, conf=0.1, **predict_kwargs)
         except Exception as exc:
             self.logger.exception("Vehicle tracking failed: %s", exc)
             return {**empty, "reason": f"tracking error: {exc}"}
@@ -92,10 +93,10 @@ class LicensePlateTask(BaseTask):
         active_track_ids: set = set()
 
         if results.boxes.id is not None:
-            boxes = results.boxes.xyxy.int().cpu().tolist()
-            track_ids = results.boxes.id.int().cpu().tolist()
-            class_ids = results.boxes.cls.int().cpu().tolist()
-            confs = results.boxes.conf.cpu().tolist()
+            boxes = results.boxes.xyxy.astype(int).tolist()
+            track_ids = results.boxes.id.astype(int).tolist()
+            class_ids = results.boxes.cls.astype(int).tolist()
+            confs = results.boxes.conf.tolist()
             active_track_ids = set(track_ids)
 
             for box, track_id, cls_id, veh_conf in zip(boxes, track_ids, class_ids, confs):

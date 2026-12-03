@@ -1,8 +1,4 @@
-"""INTRUSION: pose + per-camera ByteTrack + visible knee/ankle ROI contact.
-
-Only a confident knee or ankle on/inside the ROI counts as inside. Bounding-box
-intersection is retained as a diagnostic and never confirms an intrusion.
-"""
+"""Person-first intrusion with compatible pose and opt-in rider/box policies."""
 from __future__ import annotations
 
 import logging
@@ -22,6 +18,7 @@ from .geometry import (
     polygon_to_pixel,
 )
 from .state import IntrusionConfig, IntrusionTracker, TrackState
+from .association import EntryMotion, RiderAssociator, TrackContinuity
 
 # BGR colours
 _COLOR_NEUTRAL = (170, 170, 170)   # person outside the ROI
@@ -36,7 +33,7 @@ class IntrusionTask(BaseTask):
     #: One episode = one event with a growing evidence collection.
     supports_evidence_session = True
     description = (
-        "YOLO pose + ByteTrack -> knee/ankle ROI contact -> per-track "
+        "Shared YOLO + camera tracking -> person/rider ROI contact -> per-track "
         "debounce/dwell -> one INTRUSION event per entry."
     )
 
@@ -61,16 +58,61 @@ class IntrusionTask(BaseTask):
         self._pose_session = None
         self._keypoint_conf = float(getattr(settings, "pose_keypoint_conf", 0.5))
         self._pending_event_image: Optional[np.ndarray] = None
-        self._static_roi = normalize_polygon(getattr(settings, "roi_polygon_inline", None))
+        raw_roi = getattr(settings, "roi_polygon_inline", None)
+        if isinstance(raw_roi, str):
+            import json
+            raw_roi = json.loads(raw_roi)
+        self._static_roi = normalize_polygon(raw_roi)
+        self._class_names = {0: "person"}
+        self._diagnostics = {}
+        self._uncertain = []
+        self._last_observed_ms = {}
+        self.configure({})
+
+    def configure(self, options) -> None:
+        config = IntrusionConfig.for_camera(self.settings, options)
+        if config == self.config and hasattr(self, "_continuity"):
+            return
+        old_mode = self.config.spatial_mode
+        # Load/validate before replacing a working policy. A missing optional
+        # checkpoint must leave this camera and all other workers running.
+        next_session = None
+        if self._pose_session is not None and old_mode != config.spatial_mode:
+            next_session = (self.registry.new_pose_session() if config.spatial_mode == "pose"
+                            else self.registry.new_detection_session())
+        self.config = config
+        self.tracker = IntrusionTracker(config)
+        self._continuity = TrackContinuity(config.observation_gap_ms, config.association_gap_frames)
+        self._riders = RiderAssociator(config.observation_gap_ms, config.association_gap_frames)
+        self._entry_motion = EntryMotion()
+        self._last_observed_ms = {}
+        if next_session is not None:
+            self._pose_session = next_session
+            self._read_classes()
 
     # ── lifecycle ─────────────────────────────────────────────────────────
     def load(self) -> None:
-        self._pose_session = self.registry.new_pose_session()
+        self._pose_session = (self.registry.new_pose_session() if self.config.spatial_mode == "pose"
+                              else self.registry.new_detection_session())
+        self._read_classes()
         self.logger.info(
-            "IntrusionTask ready | knee/ankle contact | keypoint_conf=%.2f "
+            "IntrusionTask ready | spatial=%s rider=%s | keypoint_conf=%.2f "
             "min_inside_frames=%d dwell_ms=%d",
-            self._keypoint_conf, self.config.min_inside_frames, self.config.intrusion_dwell_ms,
+            self.config.spatial_mode, self.config.rider_aware, self._keypoint_conf,
+            self.config.min_inside_frames, self.config.intrusion_dwell_ms,
         )
+
+    def _read_classes(self):
+        model = getattr(self._pose_session, "model", None)
+        names = getattr(model, "names", self._class_names)
+        self._class_names = ({int(k): str(v).lower() for k, v in names.items()} if isinstance(names, dict)
+                             else {i: str(v).lower() for i, v in enumerate(names)})
+        self._person_class = next((k for k, v in self._class_names.items() if v == "person"), None)
+        if self._person_class is None:
+            raise ValueError("Intrusion detector has no person class")
+        self._vehicle_classes = [k for k, v in self._class_names.items() if v in {"motorcycle", "bicycle"}]
+        if self.config.rider_aware and not self._vehicle_classes:
+            self.logger.warning("Rider association unavailable: detector has no motorcycle/bicycle classes; person-only fallback")
 
     # ── inference ─────────────────────────────────────────────────────────
     def process(self, frame: np.ndarray, context: Optional[dict] = None) -> dict:
@@ -96,7 +138,7 @@ class IntrusionTask(BaseTask):
             results = self._pose_session.track(
                 frame,
                 conf=self.config.person_conf,
-                classes=[0],
+                classes=[self._person_class] + (self._vehicle_classes if self.config.rider_aware else []),
                 **self.registry.yolo_predict_kwargs(),
             )
         except Exception as exc:
@@ -104,51 +146,115 @@ class IntrusionTask(BaseTask):
             return {**empty, "reason": f"tracking error: {exc}"}
 
         detections: List[dict] = []
+        vehicles: List[dict] = []
+        low_confidence = 0
         observations: Dict[int, bool] = {}
+        now_ms = float((context or {}).get("observed_at_ms", time.monotonic() * 1000.0))
 
         if results.boxes is not None and results.boxes.id is not None:
             boxes = results.boxes.xyxy.tolist()
             track_ids = results.boxes.id.tolist()
             confs = results.boxes.conf.tolist()
+            classes = results.boxes.cls.tolist() if getattr(results.boxes, "cls", None) is not None else [self._person_class]*len(boxes)
 
-            poses = results.keypoints.data.tolist() if results.keypoints is not None else []
-            for index, (box, track_id, conf) in enumerate(zip(boxes, track_ids, confs)):
+            keypoints = getattr(results, "keypoints", None)
+            poses = keypoints.data.tolist() if keypoints is not None else []
+            for index, (box, track_id, conf, cls) in enumerate(zip(boxes, track_ids, confs, classes)):
+                if not all(np.isfinite(v) for v in [*box, track_id, conf, cls]):
+                    continue
+                if conf < self.config.person_conf:
+                    if int(cls) == self._person_class:
+                        low_confidence += 1
+                    continue
                 clean = clamp_box(box, w, h)
                 if clean is None:
                     continue
-                # Bbox overlap remains diagnostic only.
+                if int(cls) != self._person_class:
+                    if int(cls) in self._vehicle_classes:
+                        vehicles.append({"trackId": int(track_id), "box": list(clean), "confidence": float(conf),
+                                         "className": self._class_names[int(cls)]})
+                    continue
                 overlap = self._roi_mask.overlap_ratio(clean, w, h)
                 contacts = lower_body_contacts(
                     poses[index] if index < len(poses) else None,
                     roi_px, w, h, self._keypoint_conf,
                 )
-                inside = any(point["insideRoi"] for point in contacts)
-                observations[int(track_id)] = inside
+                inside = (any(point["insideRoi"] for point in contacts) if self.config.spatial_mode == "pose"
+                          else overlap > 0 and overlap >= self.config.overlap_threshold)
                 detections.append(
                     {
                         "trackId": int(track_id),
                         "box": [int(v) for v in clean],
-                        "confidence": round(float(conf), 3),
+                        "confidence": float(conf),
                         "roiOverlap": round(float(overlap), 3),
                         "insideRoi": bool(inside),
                         "contactPoints": contacts,
-                        "contactMode": "knee_or_ankle",
+                        "contactMode": "knee_or_ankle" if self.config.spatial_mode == "pose" else "bbox_overlap",
+                        "detectionSubtype": "PERSON",
                     }
                 )
 
-        now_ms = time.time() * 1000.0
-        decisions = self.tracker.tick(self._frame_idx, now_ms, observations)
+        self._continuity.resolve(detections, now_ms, self._frame_idx)
+        moving_ids = self._entry_motion.update(detections, now_ms)
+        associations, self._uncertain = self._riders.update(detections, vehicles, now_ms, self._frame_idx)
+        reliable = set()
+        for det in detections:
+            pair = associations.get(det["trackId"])
+            if self.config.rider_aware:
+                det["riderAssociationReason"] = "ASSOCIATED" if pair else "NO_RIDER_ASSOCIATION"
+            if pair:
+                vehicle = pair["vehicle"]
+                x1, y1, x2, y2 = vehicle["box"]
+                # Conservative central vehicle footprint, only with a visible,
+                # motion-verified human pair. Never promotes a vehicle alone.
+                footprint = [x1+.15*(x2-x1), y1+.15*(y2-y1), x2-.15*(x2-x1), y2-.1*(y2-y1)]
+                vehicle_overlap = self._roi_mask.overlap_ratio(footprint, w, h)
+                det.update(detectionSubtype="MOTORCYCLE_RIDER" if vehicle["className"] == "motorcycle" else "BICYCLE_RIDER",
+                           vehicleTrackId=vehicle["trackId"], vehicleBox=vehicle["box"],
+                           vehicleConfidence=vehicle["confidence"], associationScore=pair["score"],
+                           vehicleRoiOverlap=vehicle_overlap)
+                if vehicle_overlap > 0 and vehicle_overlap >= self.config.overlap_threshold:
+                    det["insideRoi"] = True
+                    det["contactMode"] = "rider_footprint"
+            motion_ok = (not self.config.motion_entry or det["trackId"] in moving_ids
+                         or self.tracker.state_of(det["trackId"]) == TrackState.INSIDE)
+            det["entryMotionVerified"] = det["trackId"] in moving_ids
+            observations[det["trackId"]] = det["insideRoi"] and motion_ok
+            det["entryMotionRequired"] = det["insideRoi"] and not motion_ok
+            if det["confidence"] >= self.config.fast_min_conf and observations[det["trackId"]]:
+                if det["contactMode"] != "rider_footprint" or (det["vehicleConfidence"] >= .5 and det["associationScore"] >= .7):
+                    reliable.add(det["trackId"])
+            self._last_observed_ms[det["trackId"]] = now_ms
+        decisions = self.tracker.tick(self._frame_idx, now_ms, observations, reliable)
+        self._last_observed_ms = {k: v for k, v in self._last_observed_ms.items()
+                                  if now_ms-v <= self.config.observation_gap_ms}
 
         for det in detections:
             decision = decisions.get(det["trackId"])
             det["state"] = decision.state.value if decision else TrackState.OUTSIDE.value
             det["insideMs"] = round(decision.inside_ms, 1) if decision else 0.0
+            det["confirmationReason"] = ("INSUFFICIENT_ENTRY_MOTION" if det["entryMotionRequired"] else
+                                          decision.reason if decision else "TRACK_LOST")
 
         new_violations = [
             det for det in detections if decisions.get(det["trackId"], None) and
             decisions[det["trackId"]].emit
         ]
 
+        reasons = {}
+        for det in detections:
+            code = det["confirmationReason"]
+            reasons[code] = reasons.get(code, 0) + 1
+        if not detections:
+            reasons["NO_PERSON_DETECTED"] = 1
+        if low_confidence:
+            reasons["LOW_PERSON_CONFIDENCE"] = low_confidence
+        self._diagnostics = {**getattr(self._pose_session, "last_diagnostics", {}),
+                             "valid_tracked_persons": len(detections), "motorcycle_detections": sum(v["className"] == "motorcycle" for v in vehicles),
+                             "bicycle_detections": sum(v["className"] == "bicycle" for v in vehicles),
+                             "rider_associations": len(associations), "roi_candidates": sum(observations.values()),
+                             "confirmed_intrusions": len(new_violations), "rejection_reasons": reasons,
+                             "rejected_candidates": sum(d["confirmationReason"] not in {"CONFIRMED", "EPISODE_ACTIVE"} for d in detections)}
         return {
             "detections": detections,
             "violation": bool(new_violations),
@@ -156,11 +262,17 @@ class IntrusionTask(BaseTask):
             "roi": [{"x": x, "y": y} for x, y in (roi_norm or [])],
             "count": len(detections),
             "reason": "",
+            "vehicles": vehicles,
+            "uncertain_riders": self._uncertain,
+            "diagnostics": self._diagnostics,
+            "session_active": any(self.tracker.state_of(k) == TrackState.INSIDE for k in self._last_observed_ms),
         }
 
     # ── annotation ────────────────────────────────────────────────────────
     def annotate(self, frame: np.ndarray, result: dict) -> np.ndarray:
         out = frame.copy()
+        if not self.config.debug_overlay:
+            return out
         h, w = out.shape[:2]
 
         roi = normalize_polygon(result.get("roi"))
@@ -187,11 +299,16 @@ class IntrusionTask(BaseTask):
             # Mark the actual joints used by the contact rule.
             label = (
                 f"ID {det['trackId']}  {det['confidence']:.0%}"
-                f" | knee/ankle {'IN' if det['insideRoi'] else 'OUT'}"
+                f" | {det.get('contactMode', '')} {'IN' if det['insideRoi'] else 'OUT'}"
+                f" {det.get('roiOverlap', 0):.0%}"
             )
             if tag:
                 label = f"{tag}  {label}"
             _put_label(out, label, x1, y1, color)
+            if "vehicleBox" in det:
+                vx1, vy1, vx2, vy2 = det["vehicleBox"]
+                cv2.rectangle(out, (vx1, vy1), (vx2, vy2), _COLOR_ENTERING, 1)
+                cv2.line(out, ((x1+x2)//2, (y1+y2)//2), ((vx1+vx2)//2, (vy1+vy2)//2), color, 1)
 
         if result.get("new_violations"):
             _put_banner(out, "INTRUSION DETECTED", _COLOR_INTRUSION)
@@ -207,7 +324,7 @@ class IntrusionTask(BaseTask):
         Drives the evidence session: snapshots continue and the recording keeps
         running until the last violating track has left (then post-roll).
         """
-        return any(
+        return result.get("session_active", False) or any(
             det.get("state") == TrackState.INSIDE.value
             for det in result.get("detections", [])
         )
@@ -222,8 +339,11 @@ class IntrusionTask(BaseTask):
             "track_id": det.get("trackId"),
             "roi_overlap": det.get("roiOverlap"),
             "roi_points": len(result.get("roi", [])),
-            "contact_mode": "knee_or_ankle",
+            "contact_mode": det.get("contactMode"),
             "contact_points": det.get("contactPoints", []),
+            "detection_subtype": det.get("detectionSubtype"),
+            "person_confidence": det.get("confidence"),
+            **{k: det[k] for k in ("vehicleConfidence", "associationScore", "vehicleRoiOverlap", "vehicleTrackId") if k in det},
         }
 
     def event_images(
@@ -241,6 +361,7 @@ class IntrusionTask(BaseTask):
         page — which filters ``plate_text IS NOT NULL`` — is unaffected)."""
         return {
             "result": {
+                **fields,
                 "task": self.name,
                 "event_type": self.event_type,
                 "track_id": fields.get("track_id"),
@@ -264,15 +385,19 @@ class IntrusionTask(BaseTask):
         raw = None
         if self.roi_provider is not None:
             raw = self.roi_provider.current()
-        if raw:
-            return normalize_polygon(raw) or self._static_roi
+            return normalize_polygon(raw)
         return self._static_roi
 
     def status_extra(self) -> dict:
         return {
             "roi": self._current_roi(),
             "roi_source": self.roi_provider.describe() if self.roi_provider else None,
-            "contact_mode": "knee_or_ankle",
+            "contact_mode": self.config.spatial_mode,
+            "sensitivity_profile": self.config.profile,
+            "rider_aware": self.config.rider_aware,
+            "rider_supported": bool(getattr(self, "_vehicle_classes", [])),
+            "diagnostics": self._diagnostics,
+            "uncertain_riders": self._uncertain,
             "keypoint_conf": self._keypoint_conf,
             "active_tracks": len(self.tracker.active_track_ids()),
         }

@@ -42,21 +42,31 @@ class ModelRegistry:
         self.warnings: list = []
 
     # ── public API ────────────────────────────────────────────────────────
-    def load(self) -> None:
+    def load(self, tasks=None) -> None:
         self._pick_device()
-        if self._is_person_task():
-            self._load_pose()
-            self.logger.info("Pose model loaded (task=%s)", self.settings.task_name)
-            return
+        self.ensure_tasks(tasks if tasks is not None else [self.settings.task_name])
 
-        self.vehicle_model, self.vehicle_source = self._load_yolo(
-            self.settings.vehicle_engine_path, self.settings.vehicle_model_path,
-            "vehicle", env_var="VEHICLE_MODEL_PATH",
-        )
-        self.plate_model, self.plate_source = self._load_yolo(
-            self.settings.plate_engine_path, self.settings.plate_model_path,
-            "plate", env_var="PLATE_MODEL_PATH",
-        )
+    def ensure_tasks(self, tasks) -> None:
+        from ..tasks.factory import resolve_task_name
+        for task in {resolve_task_name(t) for t in tasks}:
+            if task == "intrusion":
+                # Intrusion chooses pose or boxes from its camera policy.
+                continue
+            self._load_license_plate()
+
+    def _load_license_plate(self) -> None:
+        if self.vehicle_model is not None and self.plate_model is not None:
+            return
+        if self.vehicle_model is None:
+            self.vehicle_model, self.vehicle_source = self._load_yolo(
+                self.settings.vehicle_engine_path, self.settings.vehicle_model_path,
+                "vehicle", env_var="VEHICLE_MODEL_PATH",
+            )
+        if self.plate_model is None:
+            self.plate_model, self.plate_source = self._load_yolo(
+                self.settings.plate_engine_path, self.settings.plate_model_path,
+                "plate", env_var="PLATE_MODEL_PATH",
+            )
         self.vehicle_names = self._read_names(self.vehicle_model)
         self.plate_names = self._read_names(self.plate_model)
         self._load_trocr()
@@ -78,10 +88,22 @@ class ModelRegistry:
         self._load_pose()
         return PoseTrackingSession(self.pose_model)
 
-    def _is_person_task(self) -> bool:
-        return (self.settings.task_name or "").strip().lower() in (
-            "intrusion", "restricted_zone", "person",
-        )
+    def new_detection_session(self):
+        from .pose_tracking import PoseTrackingSession
+        if self.person_model is None:
+            self.person_model, self.person_source = self._load_yolo(
+                self.settings.person_engine_path, self.settings.person_model_path,
+                "person", env_var="PERSON_MODEL_PATH",
+            )
+            self.person_names = self._read_names(self.person_model)
+        if "person" not in {name.lower() for name in self.person_names.values()}:
+            raise ValueError("PERSON_MODEL_PATH must expose a person class")
+        return PoseTrackingSession(self.person_model)
+
+    def new_vehicle_session(self):
+        from .pose_tracking import PoseTrackingSession
+        self._load_license_plate()
+        return PoseTrackingSession(self.vehicle_model)
 
     def yolo_predict_kwargs(self) -> dict:
         kwargs: dict = {"verbose": False, "device": self.yolo_device}
@@ -91,7 +113,17 @@ class ModelRegistry:
         return kwargs
 
     def describe(self) -> dict:
+        gpu_memory = None
+        if self.device == "cuda":
+            try:
+                import torch
+                gpu_memory = {"allocated_mb": round(torch.cuda.memory_allocated()/1048576, 1),
+                              "reserved_mb": round(torch.cuda.memory_reserved()/1048576, 1),
+                              "peak_allocated_mb": round(torch.cuda.max_memory_allocated()/1048576, 1)}
+            except Exception:
+                pass
         return {
+            "gpu_memory": gpu_memory,
             "device": self.device,
             "yolo_device": self.yolo_device,
             "fp16": bool(self.settings.use_fp16 and self.device == "cuda"),
