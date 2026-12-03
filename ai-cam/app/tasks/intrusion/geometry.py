@@ -15,18 +15,8 @@ Coordinate contract (must stay identical to the MonitoringAI ROI editor)
       px = normalized_x * frame_width
       py = normalized_y * frame_height
 
-* The INTRUSION decision is based on how much of the person's **bounding box**
-  overlaps the ROI polygon::
-
-      roi_overlap_ratio = area(person_bbox ∩ roi_polygon) / area(person_bbox)
-
-  The denominator is the **PERSON BBOX** area — never the ROI area, and never
-  IoU against the whole ROI — because the ROI may cover a large part of the
-  frame. This is robust for distant / elevated CCTV (construction sites, utility
-  poles, occluded or tiny people) where the feet are often not visible.
-
-* ``foot_point`` (bottom-center) is kept ONLY as an optional diagnostic helper.
-  It must **never** decide whether a person has entered the ROI.
+* Live intrusion uses confident COCO knee/ankle keypoints on or inside the ROI.
+* Bbox overlap and bottom-center helpers remain for legacy benchmark analysis.
 
 Everything in this module is pure (no models, no I/O) so it can be unit-tested
 without a GPU or a neural network.
@@ -104,8 +94,7 @@ def polygon_to_pixel(
 def foot_point(box: Iterable[float]) -> Point:
     """Ground-contact point of a bbox ``[x1, y1, x2, y2]``: bottom-center.
 
-    DIAGNOSTIC ONLY. The intrusion decision uses :func:`box_roi_overlap_ratio`,
-    never this point — feet are frequently invisible on distant/elevated CCTV.
+    Diagnostic / legacy benchmark only; live intrusion uses pose joints.
     """
     x1, y1, x2, y2 = (float(v) for v in box)
     return ((x1 + x2) / 2.0, y2)
@@ -126,6 +115,30 @@ def point_in_polygon(point: Point, polygon_px: Optional[np.ndarray]) -> bool:
     px, py = float(point[0]), float(point[1])
     result = cv2.pointPolygonTest(polygon_px, (px, py), False)
     return result >= 0.0
+
+
+def lower_body_contacts(keypoints, polygon_px, width: int, height: int, min_conf: float = 0.5) -> list:
+    """Visible COCO knees/ankles (13..16), with boundary-inclusive ROI contact.
+
+    No bbox-derived estimates: absent/occluded joints cannot confirm contact.
+    COCO ankles are the pose model's available proxy for foot position.
+    """
+    joints = ((13, "left_knee"), (14, "right_knee"),
+              (15, "left_ankle"), (16, "right_ankle"))
+    points = []
+    for index, name in joints:
+        if keypoints is None or len(keypoints) <= index or len(keypoints[index]) < 3:
+            continue
+        x, y, conf = (float(v) for v in keypoints[index][:3])
+        if not all(np.isfinite(v) for v in (x, y, conf)):
+            continue
+        if conf <= 0 or conf < min_conf or not (0 <= x < width and 0 <= y < height):
+            continue
+        if x == 0 and y == 0:  # Ultralytics may mask invisible joints as (0, 0).
+            continue
+        points.append({"name": name, "x": x, "y": y, "confidence": round(conf, 3),
+                       "insideRoi": point_in_polygon((x, y), polygon_px)})
+    return points
 
 
 def polygon_area_px(polygon_px: Optional[np.ndarray]) -> float:
@@ -151,7 +164,7 @@ def clamp_box(box: Iterable[float], width: int, height: int) -> Optional[Tuple[i
     return x1, y1, x2, y2
 
 
-# ── bbox ∩ ROI overlap (the intrusion decision) ───────────────────────────────
+# ── bbox ∩ ROI overlap (diagnostics / legacy benchmark) ───────────────────────────────
 def build_roi_mask(
     polygon_px: Optional[np.ndarray], width: int, height: int
 ) -> Optional[np.ndarray]:

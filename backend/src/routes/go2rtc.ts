@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { authenticate, authorize } from '../middleware/auth';
 import {
   buildGo2rtcSource,
+  isVideoSource,
   deleteStream,
   listStreams,
   listVideoDevices,
@@ -19,8 +20,10 @@ const streamSchema = z.object({
 
 // Source description shared by the test + provisioning endpoints.
 const sourceSchema = z.object({
-  sourceType: z.enum(['rtsp', 'webcam', 'go2rtc', 'nvr']),
+  sourceType: z.enum(['rtsp', 'webcam', 'go2rtc', 'nvr', 'video']),
   rtspUrl: z.string().optional(),
+  videoPath: z.string().trim().refine(isVideoSource,
+    'Use an absolute video path without spaces, or a direct HTTP(S) URL (encode spaces as %20)').optional(),
   username: z.string().optional(),
   password: z.string().optional(),
   device: z.string().optional(),
@@ -76,7 +79,7 @@ router.post('/test', authenticate, authorize('Admin', 'Manager'), async (req: Re
 
     const src = buildGo2rtcSource(body);
     if (!src) {
-      res.status(400).json({ success: false, message: 'A source URL or device is required' });
+      res.status(400).json({ success: false, message: 'A valid source URL, absolute video path, or device is required' });
       return;
     }
 

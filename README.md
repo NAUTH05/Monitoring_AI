@@ -647,73 +647,48 @@ Engine chỉ đúng cho GPU hiện tại — **không** dùng engine của máy 
 
 ## Intrusion Detection Development
 
-Module **INTRUSION** phát hiện **người** đi vào vùng ROI do người dùng vẽ trên
-dashboard. Nguyên tắc thiết kế (bám sát yêu cầu):
+Module **INTRUSION** dùng YOLO pose (COCO 17 điểm) để phát hiện đầu gối và
+cổ chân. Chỉ khi **ít nhất một đầu gối hoặc cổ chân** đủ độ tin cậy nằm trong
+hoặc chạm biên polygon ROI thì track mới được tính là đang vào vùng cấm.
+Cổ chân là điểm đại diện cho vị trí bàn chân trong mô hình này. Tay, đầu hoặc
+thân người chồng lên ROI không đủ để kích hoạt; không suy đoán điểm chân từ bbox
+khi khớp bị che/mất. `POSE_KEYPOINT_CONF=0.5` điều chỉnh độ tin cậy tối thiểu.
 
-- **Không huấn luyện lớp "intrusion".** Model chỉ phát hiện lớp `person`.
-  "Xâm nhập" là **trạng thái runtime**: người được track có **bounding box
-  chồng lên** polygon ROI.
-- **Quyết định dựa trên BBOX chồng ROI, KHÔNG dựa vào điểm chân.** Điểm chân
-  (bottom-center) không đáng tin với camera xa/cao (công trường, cột điện) khi
-  bàn chân không nhìn thấy.
-- **Tách bạch**: phát hiện người (`app/tasks/intrusion/task.py`) tách khỏi logic
-  nghiệp vụ ROI (`geometry.py` + `state.py`).
-- **Không sửa** module biển số / `vehicle_model.pt` / `plate_model.pt` / TrOCR.
+Sau kiểm tra không gian, vẫn áp dụng `INTRUSION_MIN_INSIDE_FRAMES` và
+`INTRUSION_DWELL_MS` trước khi phát một sự kiện cho mỗi lần vào vùng.
+Mặc định: 3 khung liên tiếp và 1 giây; muốn xác nhận ngay khi chạm, đặt lần lượt
+`1` và `0`. Cơ chế rời vùng, cooldown và thu bằng chứng giữ nguyên.
 
-### Cách xác định xâm nhập (bbox ∩ ROI)
-
-```
-roiOverlap = area(person_bbox ∩ roi_polygon) / area(person_bbox)
-insideRoi  = roiOverlap >= INTRUSION_OVERLAP_THRESHOLD
-```
-
-- Mẫu số là **diện tích bbox của người** — **không** phải diện tích ROI và
-  **không** dùng IoU với cả ROI (ROI có thể chiếm phần lớn khung hình).
-- ROI là polygon tuỳ ý (kể cả **không lồi**): rasterize bằng `cv2.fillPoly` thành
-  mask nhị phân, crop theo bbox rồi đếm pixel. Mask được **cache**, chỉ dựng lại
-  khi ROI hoặc kích thước frame thay đổi.
-- Ví dụ: bbox 10.000 px, 3.000 px nằm trong ROI → `roiOverlap = 0.30`.
-
-**Vì sao không dùng điểm chân?** Với camera xa/cao (công trường, hạ tầng điện
-lực), người rất nhỏ trong khung, bị che khuất, hoặc bàn chân ngoài khung → điểm
-chân nằm ngoài ROI dù cả người đã ở trong vùng cấm. Tỉ lệ bbox chồng ROI ổn định
-hơn nhiều trong các tình huống này.
-
-#### Tinh chỉnh `INTRUSION_OVERLAP_THRESHOLD` (0.0 .. 1.0)
-
-| Giá trị | Ý nghĩa |
-|---|---|
-| `0.05` | Rất nhạy — kích hoạt khi người vừa chạm vào ROI |
-| `0.15` | **Mặc định khuyến nghị** |
-| `0.30` | Cần một phần đáng kể thân người vào ROI |
-| `0.50` | Cần khoảng một nửa bbox nằm trong ROI |
-
-### Kiến trúc
+Luồng runtime:
 
 ```
-ai-cam/app/tasks/intrusion/
-├── geometry.py   # normalize_polygon, polygon_to_pixel, build_roi_mask,
-│                 # box_roi_overlap_ratio, RoiMaskCache  (foot_point: chỉ để debug)
-├── state.py      # IntrusionTracker: OUTSIDE→ENTERING→INSIDE→EXITED + dwell/cooldown
-└── task.py       # IntrusionTask: YOLO person + ByteTrack → bbox∩ROI → event
+frame → shared YOLO pose → bbox + COCO keypoints
+      → ByteTrack riêng cho từng camera (giữ đúng liên kết ID ↔ pose)
+      → đầu gối/cổ chân đủ tin cậy nằm trong hoặc trên biên ROI
+      → debounce + dwell + cooldown → sự kiện INTRUSION
 ```
 
-Luồng runtime mỗi frame:
+Payload có `contactPoints` (tọa độ, độ tin cậy, trạng thái trong vùng) và
+`contactMode: knee_or_ankle`. `roiOverlap` chỉ là số liệu chẩn đoán; không còn
+quyết định xâm nhập. `INTRUSION_OVERLAP_THRESHOLD` chỉ còn dùng trong benchmark
+bbox cũ. Mô hình biển số không thay đổi.
 
-```
-frame → person detector (YOLO) → bbox → ByteTrack (track ID)
-      → roiOverlap = bbox ∩ ROI  (mask, polygon tuỳ ý)
-      → insideRoi = roiOverlap >= INTRUSION_OVERLAP_THRESHOLD
-      → debounce (min_inside_frames) + dwell (dwell_ms) + cooldown
-      → sự kiện INTRUSION (một lần cho mỗi lần vào ROI đã xác nhận)
-```
+Tải model pose một lần theo [hướng dẫn AI-Cam](ai-cam/README.md#intrusion-pose-model).
+Không dùng `person_model.pt` (detect-only) thay cho model pose.
 
-Payload mỗi detection: `{trackId, box, confidence, roiOverlap, insideRoi, state}`.
+### Video có sẵn làm nguồn camera
 
-`AI_TASK_NAME=intrusion` chọn task này. Có thể dùng ngay model COCO
-`models/intrusion/person_model.pt` (lớp 0 = person) — **không cần train** để chạy.
-File model bị **gitignore** (không commit binary); cách lấy lại xem
-[`ai-cam/README.md`](ai-cam/README.md) → *Getting the base model*.
+Trong **Thêm/Sửa camera → Nguồn hình → Video có sẵn**, nhập đường dẫn tuyệt đối
+trên **máy chạy go2rtc** (ví dụ `C:/videos/camera-01.mp4`, `/data/camera-01.mp4`)
+hoặc URL HTTP(S) dẫn trực tiếp đến video. Chọn **Kiểm tra kết nối**, lưu camera,
+bật Intrusion và vẽ vùng cấm như camera IP.
+
+Video được chuyển thành cùng một luồng RTSP/H264 để trình xem, bộ vẽ ROI và AI
+cùng xem một thời điểm; chạy theo tốc độ gốc, go2rtc phát lại từ đầu khi hết.
+Có thể gián đoạn ngắn ở điểm lặp. Nguồn phải tua lại được. Do giới hạn API của
+go2rtc, đường dẫn không chứa khoảng trắng; URL có thể mã hóa khoảng trắng bằng
+`%20`. Đây là phát lại như camera, không phải công cụ đo offline theo thời gian
+video. Khi chạy thật vẫn dùng mốc thời gian hiện tại cho sự kiện.
 
 ### Chạy từ zero → dashboard
 
@@ -729,9 +704,9 @@ mô-đun **Intrusion Detection** → vẽ vùng cấm. AI-Cam tự phát hiện 
 `ai-cam/.env` chỉ còn cấu hình **cấp dịch vụ**:
 
 ```ini
-PERSON_MODEL_PATH=models/intrusion/person_model.pt
+POSE_MODEL_PATH=models/intrusion/yolov8n-pose.pt
+POSE_KEYPOINT_CONF=0.5
 PERSON_CONF_THRESH=0.35
-INTRUSION_OVERLAP_THRESHOLD=0.15
 INTRUSION_EVIDENCE_INTERVAL_SECONDS=3
 INTRUSION_RECORD_POSTROLL_SECONDS=5
 INTRUSION_RECORD_MAX_SECONDS=120
@@ -792,10 +767,10 @@ cd ai-cam
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-Bao phủ: tỉ lệ chồng bbox∩ROI (ngoài=0, trong≈1, 50%≈0.5, chạm cạnh≈0, dưới/đúng/
-trên ngưỡng, polygon không lồi, bbox bị cắt bởi biên frame, ROI rỗng/không hợp lệ,
-bbox nhỏ), chuẩn hoá→pixel, vào/ở/ra, bắn sự kiện một lần, cooldown, và trường hợp
-**chân ngoài ROI nhưng thân người chồng ROI vẫn kích hoạt**.
+Bao phủ: đầu gối/cổ chân trong vùng hoặc chạm biên, điểm thiếu/độ tin cậy thấp,
+chỉ thân người chồng ROI không kích hoạt, nhiều người/camera không trộn pose,
+vào/ở/ra, sự kiện một lần và cooldown. Các hàm hình học bbox cũ vẫn được kiểm thử
+để phục vụ benchmark lịch sử.
 
 ### Bảo mật
 
@@ -862,7 +837,7 @@ cd backend; npm test
 cd frontend; npm test
 ```
 
-Bao phủ: tỉ lệ bbox∩ROI + state machine, **evidence session** (1 event / snapshot
+Bao phủ: pose contact + state machine, hình học bbox cũ, **evidence session** (1 event / snapshot
 3s / video post-roll / giới hạn 120s / nhiều camera độc lập), **multi-camera
 reconcile** (thêm / bỏ / disable / ROI cập nhật live không restart), **storage**
 (local ảnh + bytes + file, interface MinIO), **go2rtc orchestration** (sinh tên

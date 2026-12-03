@@ -33,6 +33,8 @@ class ModelRegistry:
         self.person_model: Any = None
         self.person_source: Optional[str] = None
         self.person_names: dict = {}
+        self.pose_model: Any = None
+        self.pose_source: Optional[str] = None
         self.trocr_processor: Any = None
         self.trocr_model: Any = None
         self.ocr_device: str = "cpu"
@@ -43,16 +45,8 @@ class ModelRegistry:
     def load(self) -> None:
         self._pick_device()
         if self._is_person_task():
-            # Intrusion only needs the person detector; skip the (heavy)
-            # vehicle/plate YOLO + TrOCR stack to save VRAM on the 4 GB GPU.
-            self.person_model, self.person_source = self._load_yolo(
-                self.settings.person_engine_path,
-                self.settings.person_model_path,
-                "person",
-                env_var="PERSON_MODEL_PATH",
-            )
-            self.person_names = self._read_names(self.person_model)
-            self.logger.info("Person-only model set loaded (task=%s)", self.settings.task_name)
+            self._load_pose()
+            self.logger.info("Pose model loaded (task=%s)", self.settings.task_name)
             return
 
         self.vehicle_model, self.vehicle_source = self._load_yolo(
@@ -66,6 +60,23 @@ class ModelRegistry:
         self.vehicle_names = self._read_names(self.vehicle_model)
         self.plate_names = self._read_names(self.plate_model)
         self._load_trocr()
+
+    def _load_pose(self) -> None:
+        if self.pose_model is None:
+            self.pose_model, self.pose_source = self._load_yolo(
+                self.settings.pose_engine_path, self.settings.pose_model_path,
+                "pose", env_var="POSE_MODEL_PATH", task="pose",
+            )
+            if getattr(self.pose_model, "task", None) != "pose":
+                self.pose_model = None
+                raise ValueError("POSE_MODEL_PATH must contain a COCO pose model with 17 keypoints")
+
+    def new_pose_session(self):
+        from .pose_tracking import PoseTrackingSession
+
+        # Runtime-config may enable intrusion even when the default task is ANPR.
+        self._load_pose()
+        return PoseTrackingSession(self.pose_model)
 
     def _is_person_task(self) -> bool:
         return (self.settings.task_name or "").strip().lower() in (
@@ -91,6 +102,7 @@ class ModelRegistry:
             "plate_classes": self.plate_names,
             "person_model": self.person_source,
             "person_classes": self.person_names,
+            "pose_model": self.pose_source,
             "ocr_device": self.ocr_device,
             "ocr_loaded": self.ocr_loaded,
             "warnings": self.warnings,
@@ -120,13 +132,14 @@ class ModelRegistry:
 
     # ── YOLO ──────────────────────────────────────────────────────────────
     def _load_yolo(
-        self, engine: Path, pt: Path, tag: str, env_var: str = "MODEL_PATH"
+        self, engine: Path, pt: Path, tag: str, env_var: str = "MODEL_PATH",
+        task: str = "detect"
     ) -> Tuple[Any, Optional[str]]:
         from ultralytics import YOLO
 
         if self.settings.prefer_tensorrt and engine.exists():
             try:
-                model = YOLO(str(engine), task="detect")
+                model = YOLO(str(engine), task=task)
                 self.logger.info("%s model loaded from TensorRT engine: %s", tag, engine.name)
                 return model, str(engine)
             except Exception as exc:
@@ -142,7 +155,7 @@ class ModelRegistry:
                 f"Pass the correct path via {env_var}."
             )
 
-        model = YOLO(str(pt), task="detect")
+        model = YOLO(str(pt), task=task)
         self.logger.info("%s model loaded from weights: %s", tag, pt.name)
         return model, str(pt)
 

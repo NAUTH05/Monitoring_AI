@@ -11,6 +11,7 @@ import {
   Loader2,
   Network,
   Radio,
+  Film,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -25,7 +26,7 @@ import { useTranslation } from "react-i18next";
  * Edit    -> PUT  /api/cameras/:id        (source changes update the same stream)
  */
 
-type SourceType = "rtsp" | "webcam" | "go2rtc" | "nvr" | "keep";
+type SourceType = "rtsp" | "webcam" | "go2rtc" | "nvr" | "video" | "keep";
 
 const RESOLUTIONS = ["640x480", "1280x720", "1920x1080"];
 const FPS_OPTIONS = [15, 20, 25, 30];
@@ -51,6 +52,7 @@ export function CameraFormDialog({ camera, onClose, onSuccess }: Props) {
   const [sourceType, setSourceType] = useState<SourceType>(isEdit ? "keep" : "rtsp");
 
   const [rtspUrl, setRtspUrl] = useState("");
+  const [videoPath, setVideoPath] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [device, setDevice] = useState("");
@@ -117,6 +119,7 @@ export function CameraFormDialog({ camera, onClose, onSuccess }: Props) {
     if (sourceType === "keep") return {};
     return {
       sourceType,
+      videoPath: sourceType === "video" ? videoPath : undefined,
       rtspUrl: sourceType === "rtsp" || sourceType === "nvr" ? rtspUrl : undefined,
       username: username || undefined,
       password: password || undefined,
@@ -166,6 +169,7 @@ export function CameraFormDialog({ camera, onClose, onSuccess }: Props) {
 
   const sourceOptions: { id: SourceType; label: string; hint: string; icon: React.ReactNode }[] = [
     { id: "rtsp", label: t("cameraWizard.srcRtsp"), hint: t("cameraWizard.srcRtspHint"), icon: <Network className="w-4 h-4" /> },
+    { id: "video", label: t("cameraWizard.srcVideo"), hint: t("cameraWizard.srcVideoHint"), icon: <Film className="w-4 h-4" /> },
     { id: "webcam", label: t("cameraWizard.srcWebcam"), hint: t("cameraWizard.srcWebcamHint"), icon: <HardDrive className="w-4 h-4" /> },
     { id: "go2rtc", label: t("cameraWizard.srcExisting"), hint: t("cameraWizard.srcExistingHint"), icon: <Radio className="w-4 h-4" /> },
     { id: "nvr", label: t("cameraWizard.srcNvr"), hint: t("cameraWizard.srcNvrHint"), icon: <Globe className="w-4 h-4" /> },
@@ -262,6 +266,16 @@ export function CameraFormDialog({ camera, onClose, onSuccess }: Props) {
                     <input className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)}
                       placeholder={t("cameraWizard.password")} />
                   </div>
+                </div>
+              )}
+
+              {sourceType === "video" && (
+                <div className="space-y-3">
+                  <label className="block text-xs text-neutral-400 mb-1" htmlFor="camera-video-path">{t("cameraWizard.videoPath")}</label>
+                  <input id="camera-video-path" className={inputCls} value={videoPath}
+                    onChange={(e) => { setVideoPath(e.target.value); setTestResult(null); }}
+                    placeholder="C:/videos/camera-01.mp4" />
+                  <p className="text-[11px] text-neutral-500">{t("cameraWizard.videoNote")}</p>
                 </div>
               )}
 

@@ -74,3 +74,26 @@ test('playback + ai source urls are derived from the stream name', () => {
 test('stream names are URL-encoded in the playback url', () => {
   assert.ok(playbackUrl('cam a').includes('src=cam%20a'));
 });
+
+test('recorded video loops at native speed with a native file input', () => {
+  assert.equal(
+    buildGo2rtcSource({ sourceType: 'video', videoPath: 'C:\\Videos\\camera-01.mp4' }),
+    'ffmpeg:C:/Videos/camera-01.mp4#input=file#video=h264',
+  );
+  assert.equal(
+    buildGo2rtcSource({ sourceType: 'video', videoPath: '/data/camera-01.mp4' }),
+    'ffmpeg:/data/camera-01.mp4#input=file#video=h264',
+  );
+});
+
+test('direct HTTP video keeps its query string and uses realtime looping input', () => {
+  const src = buildGo2rtcSource({ sourceType: 'video', videoPath: 'https://example.com/a.mp4?v=2&x=3' });
+  assert.equal(src, 'ffmpeg:https://example.com/a.mp4?v=2&x=3#input=file#video=h264');
+});
+
+test('invalid video inputs cannot add ffmpeg/go2rtc options', () => {
+  for (const videoPath of [undefined, '', '/data/camera 1.mp4', 'clip.mp4', '-i clip.mp4', 'rtsp://camera/s1',
+    '/tmp/a.mp4#video=copy', '/tmp/a" -i other.mp4', '/tmp/a\nb.mp4', 'https://']) {
+    assert.equal(buildGo2rtcSource({ sourceType: 'video', videoPath }), '');
+  }
+});

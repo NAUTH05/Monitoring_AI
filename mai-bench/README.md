@@ -7,6 +7,11 @@ Bộ công cụ thu và tính **toàn bộ số liệu thực nghiệm** của b
 > - Các luật C0–C5, việc quét τ/T_d và các phép kiểm định chạy lại từ log trong vài giây đến vài phút, không cần GPU.
 > - Máy trạng thái trong công cụ đã được kiểm thử **khớp tuyệt đối** với `IntrusionTracker` của repo (`tests/test_equivalence.py`, 34 ca).
 
+> **Phạm vi sau khi đổi luật live:** C0–C5 và `replay` trong bộ này vẫn là thí nghiệm
+> bbox/điểm chân ước lượng cũ, không phải luật đầu gối/cổ chân của runtime mới.
+> `test_equivalence.py` xác nhận FSM/hình học cũ, không xác nhận toàn bộ pipeline
+> pose. Không gọi kết quả C2 là độ chính xác của hệ thống pose hiện tại.
+
 ## 1. Cài đặt
 
 ```bash
@@ -152,7 +157,7 @@ Kết quả nằm trong thư mục `runs/<exp>/report/`:
 | `../live/latency.csv`, `events_db.csv` | Độ trễ từng sự kiện; giao nhận Telegram |
 
 **Ý nghĩa các nhãn cấu hình trong `results.md`:**
-- `C2_default` là cấu hình **đang triển khai**, chạy bằng `IntrusionTracker` thật của repo khi có `--repo`.
+- `C2_default` là baseline **bbox lịch sử**, chạy bằng `IntrusionTracker` thật của repo khi có `--repo`; không đại diện cho luật pose live.
 - C2–C5 dùng tham số τ, T_d chọn trên tập validation.
 
 **Các mục `results.md` chưa tự điền được:**

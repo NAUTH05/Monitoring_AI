@@ -9,6 +9,7 @@ import { authenticate, authorize, apiKeyAuth } from '../middleware/auth';
 import {
   aiSourceUrl as streamAiSourceUrl,
   buildGo2rtcSource,
+  isVideoSource,
   deleteStream,
   makeStreamName,
   playbackUrl,
@@ -73,8 +74,10 @@ const cameraSchema = z.object({
 // A camera source as described by the wizard. The user never types a go2rtc
 // stream name or an `ffmpeg:device?...` string.
 const sourceFields = {
-  sourceType: z.enum(['rtsp', 'webcam', 'go2rtc', 'nvr']),
+  sourceType: z.enum(['rtsp', 'webcam', 'go2rtc', 'nvr', 'video']),
   rtspUrl: z.string().optional(),
+  videoPath: z.string().trim().refine(isVideoSource,
+    'Use an absolute video path without spaces, or a direct HTTP(S) URL (encode spaces as %20)').optional(),
   username: z.string().optional(),
   password: z.string().optional(),
   device: z.string().optional(),
@@ -266,7 +269,7 @@ router.post('/provision', authenticate, authorize('Admin', 'Manager'), async (re
     } else {
       const src = buildGo2rtcSource(body);
       if (!src) {
-        res.status(400).json({ success: false, message: 'A source URL or capture device is required' });
+        res.status(400).json({ success: false, message: 'A valid source URL, absolute video path, or capture device is required' });
         return;
       }
       streamName = makeStreamName(randomUUID());
@@ -387,7 +390,7 @@ router.put('/:id', authenticate, authorize('Admin', 'Manager'), async (req: Requ
       } else {
         const src = buildGo2rtcSource(spec);
         if (!src) {
-          res.status(400).json({ success: false, message: 'A source URL or capture device is required' });
+          res.status(400).json({ success: false, message: 'A valid source URL, absolute video path, or capture device is required' });
           return;
         }
         const streamName = existing.streamName || makeStreamName(existing.id);

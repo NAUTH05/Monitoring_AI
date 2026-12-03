@@ -10,7 +10,8 @@ ai-cam/
 ├── plate_model.pt / .onnx        # trained YOLO plate detector   (read-only)
 ├── trocr_vn_plate_final/         # trained TrOCR OCR model       (read-only)
 ├── models/intrusion/
-│   └── person_model.pt           # COCO person detector (class 0 = person)
+│   ├── yolov8n-pose.pt           # live knee/ankle contact detection
+│   └── person_model.pt           # legacy bbox benchmark detector
 ├── datasets/intrusion_person/    # person dataset root (empty; see TRAINING)
 ├── app/                          # runtime application code
 │   └── tasks/intrusion/          # geometry + state machine + task
@@ -145,7 +146,8 @@ from extremely small/malformed plate crops.
 | Variable | Default | Notes |
 |---|---|---|
 | `PERSON_CONF_THRESH` | `0.35` | person detection confidence |
-| `INTRUSION_OVERLAP_THRESHOLD` | `0.15` | min **bbox∩ROI overlap ratio** to count as inside (0.0..1.0). `0.05` = very sensitive, `0.15` = recommended, `0.30` = significant body, `0.50` = ~half the bbox |
+| `POSE_KEYPOINT_CONF` | `0.5` | minimum confidence for a knee/ankle ROI contact |
+| `INTRUSION_OVERLAP_THRESHOLD` | `0.15` | legacy bbox benchmark only; ignored by live intrusion |
 | `INTRUSION_MIN_INSIDE_FRAMES` | `3` | debounce: consecutive inside frames before confirming |
 | `INTRUSION_DWELL_MS` | `1000` | minimum dwell inside the ROI (ms) |
 | `INTRUSION_EVENT_COOLDOWN_MS` | `5000` | min time between events for the SAME track |
@@ -154,9 +156,37 @@ from extremely small/malformed plate crops.
 | `AI_ROI_SOURCE` | `config` | `config` = poll backend ai-config; `static` = offline file/inline |
 | `AI_ROI_POLL_SECONDS` | `5` | ROI re-read interval (live ROI edit, no model restart) |
 
-`INTRUSION_OVERLAP_THRESHOLD` is the knob that matters most: the intrusion
-decision is `roiOverlap >= INTRUSION_OVERLAP_THRESHOLD`, where `roiOverlap` is the
-fraction of the person bbox inside the ROI (never the foot point).
+Live intrusion requires a confident knee or ankle on/inside the ROI polygon,
+including its boundary. Bbox overlap remains diagnostic only. Missing joints
+never fall back to bbox estimates. Existing debounce/dwell/cooldown still apply.
+
+### Intrusion pose model
+
+The live task now requires a **COCO pose checkpoint with 17 keypoints**.
+`person_model.pt` detects boxes only and cannot implement this contact rule.
+From the `ai-cam/` directory, download the public checkpoint once:
+
+```powershell
+Invoke-WebRequest https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n-pose.pt -OutFile models/intrusion/yolov8n-pose.pt
+```
+
+Service configuration (defaults already match these paths):
+
+```ini
+POSE_MODEL_PATH=models/intrusion/yolov8n-pose.pt
+POSE_ENGINE_PATH=models/intrusion/yolov8n-pose.engine
+POSE_KEYPOINT_CONF=0.5
+```
+
+Restart AI-Cam after updating the code/model. Pose weights are shared; each camera
+owns its ByteTrack history so two video/camera feeds do not mix track identities.
+COCO joints 13/14 are knees and 15/16 are ankles (foot-position proxies).
+Contact points are included in event metadata and drawn on the AI preview.
+To confirm on the first contact frame, use `INTRUSION_MIN_INSIDE_FRAMES=1` and
+`INTRUSION_DWELL_MS=0`; defaults retain 3 frames and 1000 ms.
+
+Recorded-video sources are configured in the camera wizard; see
+[Video có sẵn làm nguồn camera](../README.md#video-có-sẵn-làm-nguồn-camera).
 
 ## 3. AI-Cam database
 
@@ -316,10 +346,14 @@ MONITORING_CAMERA_ID=<uuid of the Laptop Webcam camera>
 | Images 404 in UI | `AICAM_EVENTS_DIR` must equal `AI_CAM_STORAGE_DIR` |
 | `'half' deprecated` removed | Already avoided: runtime passes `quantize=16` |
 
-## INTRUSION AI TRAINING
+## INTRUSION AI TRAINING (legacy person-box benchmark)
+
+These training/evaluation/export scripts target the historical bbox detector.
+They do not train/export the live pose model described above. Keep their outputs
+for comparisons; deploy `POSE_MODEL_PATH` for live knee/ankle contact detection.
 
 Everything needed to (re)train the **person detector** used by the `intrusion`
-task. The runtime does **not** need a custom model — a COCO checkpoint works out
+task. The legacy benchmark does **not** need a custom detector — a COCO detect checkpoint works out
 of the box. Training is only needed to specialise the detector for your own
 cameras.
 
@@ -340,7 +374,7 @@ cameras.
 > Detection Development*). Detection and ROI business logic are deliberately
 > separate.
 >
-> The runtime decides "inside the ROI" from the **fraction of the person's
+> The legacy benchmark decides "inside the ROI" from the **fraction of the person's
 > bounding box that overlaps the ROI polygon** (`roiOverlap >=
 > INTRUSION_OVERLAP_THRESHOLD`, default `0.15`) — **not** from the bottom-center
 > foot point, which is unreliable on distant/elevated CCTV.
@@ -457,7 +491,7 @@ PERSON_MODEL_PATH=models/intrusion/person_model.pt
 
 ### 9. Use with the intrusion runtime
 
-Restart AI-Cam; it loads `person_model.pt` and runs the ROI state machine. See
+Use this checkpoint with the legacy benchmark scripts. Live AI-Cam uses the pose checkpoint above. See
 [`../README.md`](../README.md) → *Intrusion Detection Development* for the ROI and
 event flow (`AI_TASK_NAME=intrusion`).
 

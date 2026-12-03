@@ -26,7 +26,7 @@ export function aiSourceUrl(streamName: string): string {
   return `${go2rtcRtspBase()}/${streamName}`;
 }
 
-export type SourceType = 'rtsp' | 'webcam' | 'go2rtc' | 'nvr';
+export type SourceType = 'rtsp' | 'webcam' | 'go2rtc' | 'nvr' | 'video';
 
 export interface SourceSpec {
   sourceType: SourceType;
@@ -37,6 +37,17 @@ export interface SourceSpec {
   resolution?: string; // e.g. 1280x720
   fps?: number;
   streamName?: string; // for sourceType = 'go2rtc'
+  videoPath?: string; // absolute path on the go2rtc host, or an HTTP(S) video URL
+}
+
+export function isVideoSource(value: string): boolean {
+  // go2rtc rejects whitespace in dynamically provisioned sources. Prevent
+  // fragments/quotes from adding FFmpeg options; encoded HTTP paths are fine.
+  if (!value || /[\s\x00-\x1f\x7f#"']/u.test(value)) return false;
+  if (/^https?:\/\//i.test(value)) {
+    try { return Boolean(new URL(value).hostname); } catch { return false; }
+  }
+  return /^(?:[a-z]:[\\/]|\/|\\\\)/i.test(value) && !value.includes('?');
 }
 
 /** Embed credentials into an RTSP URL when supplied separately. */
@@ -54,6 +65,14 @@ export function withCredentials(url: string, username?: string, password?: strin
 
 /** Build the go2rtc `src` string for a source (never shown to the user). */
 export function buildGo2rtcSource(spec: SourceSpec): string {
+  if (spec.sourceType === 'video') {
+    const input = (spec.videoPath || '').trim();
+    if (!isVideoSource(input)) return '';
+    const path = /^https?:\/\//i.test(input) ? input : input.replace(/\\/g, '/');
+    // The native file template supplies -re, including for HTTP video input.
+    // go2rtc restarts the producer at EOF while consumers remain connected.
+    return `ffmpeg:${path}#input=file#video=h264`;
+  }
   if (spec.sourceType === 'webcam') {
     const device = spec.device || '0';
     const resolution = spec.resolution || '1280x720';

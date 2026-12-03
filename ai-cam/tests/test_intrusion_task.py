@@ -24,81 +24,46 @@ ROI = [
     {"x": 0.25, "y": 0.75},
 ]
 
-# insideRoi is decided by the fraction of the PERSON BBOX inside the ROI.
-INSIDE_BOX = [200, 200, 300, 300]    # fully inside  -> roiOverlap 1.00
-OUTSIDE_BOX = [10, 10, 60, 60]       # fully outside -> roiOverlap 0.00
-PARTIAL_BOX = [110, 200, 210, 300]   # straddles x=160 -> 50/100 = 0.50
-BELOW_BOX = [70, 200, 170, 300]      # straddles x=160 -> 10/100 = 0.10 (< 0.15)
-AT_BOX = [75, 200, 175, 300]         # straddles x=160 -> 15/100 = 0.15 (== threshold)
-
-# ROI covering only the UPPER part of the frame (y in [96,240]).
-ROI_TOP = [
-    {"x": 0.25, "y": 0.20},
-    {"x": 0.75, "y": 0.20},
-    {"x": 0.75, "y": 0.50},
-    {"x": 0.25, "y": 0.50},
-]
-# Person whose FEET are well below the ROI (foot y=420 > 240) but whose body
-# still overlaps it: rows 180..239 of a 240-row box -> 0.25.
+# Pose contact, not bounding-box overlap, decides insideRoi.
+INSIDE_BOX = [200, 200, 300, 300]
+OUTSIDE_BOX = [10, 10, 60, 60]
 BODY_OVERLAP_BOX = [200, 180, 300, 420]
 
 
-class _T:
-    """Minimal stand-in for a torch tensor (.int()/.cpu()/.tolist())."""
-
-    def __init__(self, arr):
-        self._a = np.asarray(arr)
-
-    def int(self):
-        return _T(self._a.astype(np.int64))
-
-    def cpu(self):
-        return self
-
-    def tolist(self):
-        return self._a.tolist()
+def pose_points(box, **joints):
+    points = [[0., 0., 0.] for _ in range(17)]
+    x1, y1, x2, y2 = box
+    points[13] = [(x1+x2)/2, y1+(y2-y1)*0.75, 0.9]
+    points[14] = [*points[13]]
+    points[15] = [(x1+x2)/2, y2, 0.9]
+    points[16] = [*points[15]]
+    for key, value in joints.items():
+        points[int(key)] = value
+    return points
 
 
-class _Boxes:
-    def __init__(self, boxes, ids, confs):
-        self.xyxy = _T(boxes)
-        self.id = None if ids is None else _T(ids)
-        self.conf = _T(confs)
-
-
-class _Result:
-    def __init__(self, boxes):
-        self.boxes = boxes
-
-
-class FakePersonModel:
+class FakePoseSession:
     def __init__(self):
-        self._boxes = _Boxes([], None, [])
+        self.set([], [], [])
 
-    def set(self, boxes, ids, confs):
-        self._boxes = _Boxes(boxes, ids, confs)
+    def set(self, boxes, ids, confs, poses=None):
+        self.result = SimpleNamespace(
+            boxes=SimpleNamespace(xyxy=np.asarray(boxes), id=np.asarray(ids), conf=np.asarray(confs)),
+            keypoints=None if poses is None else SimpleNamespace(data=np.asarray(poses)),
+        )
 
-    def track(self, frame, **kwargs):  # noqa: ARG002
-        return [_Result(self._boxes)]
+    def track(self, frame, **kwargs):
+        return self.result
 
 
 def _make_task(roi=None, **overrides) -> IntrusionTask:
     roi = ROI if roi is None else roi
-    model = FakePersonModel()
-    registry = SimpleNamespace(
-        person_model=model,
-        person_names={0: "person"},
-        yolo_predict_kwargs=lambda: {},
-    )
+    model = FakePoseSession()
+    registry = SimpleNamespace(new_pose_session=lambda: model, yolo_predict_kwargs=lambda: {})
     settings = SimpleNamespace(
-        person_conf=0.35,
-        overlap_threshold=0.15,
-        min_inside_frames=2,
-        intrusion_dwell_ms=0,
-        event_cooldown_ms=0,
-        roi_exit_frames=2,
-        track_lost_frames=30,
-        roi_polygon_inline=None,
+        person_conf=0.35, pose_keypoint_conf=0.5, overlap_threshold=0.15,
+        min_inside_frames=2, intrusion_dwell_ms=0, event_cooldown_ms=0,
+        roi_exit_frames=2, track_lost_frames=30, roi_polygon_inline=None,
     )
     for k, v in overrides.items():
         setattr(settings, k, v)
@@ -108,79 +73,80 @@ def _make_task(roi=None, **overrides) -> IntrusionTask:
     return task
 
 
-def _feed(task: IntrusionTask, box, track_id=1, conf=0.9):
-    task.registry.person_model.set([box], [track_id], [conf])
+def _feed(task, box, track_id=1, conf=0.9, poses=None):
+    task._pose_session.set([box], [track_id], [conf], [pose_points(box)] if poses is None else poses)
     return task.process(FRAME)
 
 
 def test_detection_payload_shape():
-    task = _make_task()
-    res = _feed(task, INSIDE_BOX)
-    assert res["count"] == 1
-    det = res["detections"][0]
-    # The payload is bbox-overlap driven; footPoint is not required.
-    assert set(["trackId", "box", "confidence", "roiOverlap", "insideRoi", "state"]).issubset(det)
+    det = _feed(_make_task(), INSIDE_BOX)["detections"][0]
+    assert {"trackId", "box", "confidence", "roiOverlap", "insideRoi", "state", "contactPoints"} <= det.keys()
     assert det["insideRoi"] is True
+    assert det["contactMode"] == "knee_or_ankle"
     assert det["roiOverlap"] == 1.0
 
 
-# ── bbox ∩ ROI overlap threshold behaviour ────────────────────────────────
-def test_overlap_completely_outside_and_inside():
+def test_body_overlap_alone_never_fires():
     task = _make_task()
-    assert _feed(task, OUTSIDE_BOX)["detections"][0]["roiOverlap"] == 0.0
-    assert _feed(task, INSIDE_BOX)["detections"][0]["roiOverlap"] == 1.0
+    # Knees y=360 and feet y=420 lie below this ROI, while the torso is inside.
+    top = [{"x": .25,"y": .20},{"x": .75,"y": .20},{"x": .75,"y": .50},{"x": .25,"y": .50}]
+    task.roi_provider.current = lambda: top
+    for _ in range(5):
+        result = _feed(task, BODY_OVERLAP_BOX)
+        assert result["detections"][0]["roiOverlap"] > .15
+        assert not result["detections"][0]["insideRoi"]
+        assert not result["violation"]
 
 
-def test_overlap_below_threshold_is_outside():
+@pytest.mark.parametrize("joint", [13,14,15,16])
+@pytest.mark.parametrize("point", [[160,200,.9], [250,250,.9]])
+def test_either_knee_or_ankle_inside_or_on_boundary_counts(joint, point):
     task = _make_task()
-    det = _feed(task, BELOW_BOX)["detections"][0]
-    assert det["roiOverlap"] == pytest.approx(0.10, abs=0.01)
-    assert det["insideRoi"] is False
-    assert _feed(task, BELOW_BOX)["violation"] is False
+    points = [[0.,0.,0.] for _ in range(17)]
+    points[joint] = point
+    assert not _feed(task, INSIDE_BOX, poses=[points])["violation"]
+    assert _feed(task, INSIDE_BOX, poses=[points])["violation"]
 
 
-def test_overlap_exactly_threshold_is_inside():
+@pytest.mark.parametrize("point", [[250,250,.1], [0,0,.9], [float('nan'),200,.9], [-1,200,.9], [640,200,.9]])
+def test_unreliable_or_invalid_joints_never_confirm(point):
     task = _make_task()
-    det = _feed(task, AT_BOX)["detections"][0]
-    assert det["roiOverlap"] == pytest.approx(0.15, abs=0.005)
-    assert det["insideRoi"] is True
+    points = [[0.,0.,0.] for _ in range(17)]
+    points[15] = point
+    for _ in range(3):
+        result = _feed(task, INSIDE_BOX, poses=[points])
+        assert not result["violation"]
+        assert not result["detections"][0]["insideRoi"]
 
 
-def test_overlap_above_threshold_is_inside():
+def test_absent_pose_never_falls_back_to_bbox():
     task = _make_task()
-    det = _feed(task, PARTIAL_BOX)["detections"][0]
-    assert det["roiOverlap"] == pytest.approx(0.50, abs=0.01)
-    assert det["insideRoi"] is True
+    task._pose_session.set([INSIDE_BOX], [1], [.9])
+    for _ in range(3):
+        result = task.process(FRAME)
+        assert not result["detections"][0]["insideRoi"]
+        assert not result["violation"]
 
 
-def test_threshold_is_configurable():
-    # A high threshold makes the same 0.5-overlap box count as OUTSIDE.
-    task = _make_task(overlap_threshold=0.6)
-    det = _feed(task, PARTIAL_BOX)["detections"][0]
-    assert det["roiOverlap"] == pytest.approx(0.50, abs=0.01)
-    assert det["insideRoi"] is False
+def test_only_upper_body_keypoints_inside_never_count():
+    points = [[250.,250.,.99] for _ in range(13)] + [[20.,20.,.99] for _ in range(4)]
+    result = _feed(_make_task(), INSIDE_BOX, poses=[points])
+    assert not result["detections"][0]["insideRoi"]
 
 
-def test_feet_outside_roi_but_body_overlaps_fires():
-    task = _make_task(roi=ROI_TOP)
-    r1 = _feed(task, BODY_OVERLAP_BOX)
-    det = r1["detections"][0]
-    # The foot point (250, 420) is BELOW the ROI, yet the body overlaps it.
-    assert det["roiOverlap"] == pytest.approx(0.25, abs=0.02)
-    assert det["insideRoi"] is True
-    assert r1["violation"] is False                       # debounce (2 frames)
-    assert _feed(task, BODY_OVERLAP_BOX)["violation"] is True
+def test_keypoint_confidence_is_configurable():
+    points = pose_points(INSIDE_BOX)
+    result = _feed(_make_task(pose_keypoint_conf=.95), INSIDE_BOX, poses=[points])
+    assert not result["detections"][0]["insideRoi"]
 
 
-def test_multiple_people_with_different_overlap():
+def test_multiple_people_keep_their_own_keypoints():
     task = _make_task()
-    task.registry.person_model.set(
-        [INSIDE_BOX, PARTIAL_BOX, OUTSIDE_BOX], [1, 2, 3], [0.9, 0.8, 0.7]
-    )
+    task._pose_session.set([INSIDE_BOX, INSIDE_BOX], [9,2], [.9,.8],
+                           [pose_points(OUTSIDE_BOX), pose_points(INSIDE_BOX)])
     by_id = {d["trackId"]: d for d in task.process(FRAME)["detections"]}
-    assert by_id[1]["insideRoi"] is True and by_id[1]["roiOverlap"] == 1.0
-    assert by_id[2]["insideRoi"] is True and by_id[2]["roiOverlap"] == pytest.approx(0.50, abs=0.01)
-    assert by_id[3]["insideRoi"] is False and by_id[3]["roiOverlap"] == 0.0
+    assert not by_id[9]["insideRoi"]
+    assert by_id[2]["insideRoi"]
 
 
 def test_person_enters_roi_fires_once():

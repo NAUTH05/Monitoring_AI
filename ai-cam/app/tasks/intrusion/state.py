@@ -18,8 +18,8 @@ ROI. Instead each ByteTrack track id carries a small state machine::
 * ``event_cooldown_ms`` is an additional guard against rapid re-fires on the
   same track.
 
-The single boolean fed in per track is ``bbox∩ROI overlap ratio >= threshold``
-(see :mod:`app.tasks.intrusion.geometry`); this module never looks at points.
+The single boolean fed in per track indicates visible knee/ankle ROI contact;
+this state machine is independent of how spatial contact is measured.
 
 This module is pure Python (no numpy/cv2/models) so it is fully unit-testable.
 """
@@ -42,8 +42,7 @@ class IntrusionConfig:
     """Runtime thresholds — all configurable, no magic constants in the task."""
 
     person_conf: float = 0.35
-    #: Minimum fraction of the person bbox that must overlap the ROI before the
-    #: person counts as "inside" for the state machine. See INTRUSION_OVERLAP_THRESHOLD.
+    #: Legacy benchmark parameter, unused by the live pose contact rule.
     overlap_threshold: float = 0.15
     min_inside_frames: int = 3
     intrusion_dwell_ms: int = 1000
@@ -109,8 +108,7 @@ class IntrusionTracker:
         """Advance every observed track by one frame.
 
         ``observations`` maps ``track_id -> inside_roi``, where ``inside_roi`` is
-        ``roi_overlap_ratio >= overlap_threshold`` (bbox∩ROI overlap — NOT a foot
-        point test). Returns ``track_id -> Decision`` for the observed tracks
+        knee/ankle contact on or inside the ROI. Returns ``track_id -> Decision`` for observed tracks
         only. Stale tracks (not seen for ``track_lost_frames``) are pruned.
         """
         decisions: Dict[int, Decision] = {}

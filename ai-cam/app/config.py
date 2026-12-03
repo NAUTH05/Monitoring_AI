@@ -111,6 +111,9 @@ class Settings:
     plate_engine_path: Path
     person_model_path: Path
     person_engine_path: Path
+    pose_model_path: Path
+    pose_engine_path: Path
+    pose_keypoint_conf: float
     trocr_model_dir: Path
     prefer_tensorrt: bool
     device: str  # auto | cuda | cpu
@@ -130,7 +133,7 @@ class Settings:
 
     # ── Intrusion (person + ROI) ──────────────────────────────────────────
     person_conf: float
-    #: Fraction of the person bbox that must overlap the ROI (0.0 .. 1.0).
+    #: Legacy benchmark threshold; live intrusion uses pose keypoints.
     overlap_threshold: float
     min_inside_frames: int
     intrusion_dwell_ms: int
@@ -203,6 +206,9 @@ class Settings:
             plate_engine_path=_env_path("PLATE_ENGINE_PATH", "plate_model.engine"),
             person_model_path=_env_path("PERSON_MODEL_PATH", "models/intrusion/person_model.pt"),
             person_engine_path=_env_path("PERSON_ENGINE_PATH", "models/intrusion/person_model.engine"),
+            pose_model_path=_env_path("POSE_MODEL_PATH", "models/intrusion/yolov8n-pose.pt"),
+            pose_engine_path=_env_path("POSE_ENGINE_PATH", "models/intrusion/yolov8n-pose.engine"),
+            pose_keypoint_conf=min(1.0, max(0.0, _env_float("POSE_KEYPOINT_CONF", 0.5))),
             trocr_model_dir=_env_path("TROCR_MODEL_DIR", "trocr_vn_plate_final"),
             prefer_tensorrt=_env_bool("AI_PREFER_TENSORRT", True),
             device=device,

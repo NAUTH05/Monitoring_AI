@@ -1,26 +1,7 @@
-"""INTRUSION task — person detection + tracking + ROI business logic.
+"""INTRUSION: pose + per-camera ByteTrack + visible knee/ankle ROI contact.
 
-IMPORTANT ARCHITECTURE NOTE
----------------------------
-The neural network detects ONE visual class: **person**. There is no
-"intrusion" / "inside_roi" object class. An *intrusion* is a runtime state
-derived by this task:
-
-    frame
-      -> person YOLO (COCO 'person' class, or a custom single-class model)
-      -> ByteTrack persistent tracking
-      -> per-track person bounding box
-      -> bbox ∩ ROI overlap ratio (mask-based, arbitrary polygons)
-      -> insideRoi = roiOverlap >= INTRUSION_OVERLAP_THRESHOLD
-      -> per-track state machine (debounce / dwell / cooldown)
-      -> one INTRUSION event per confirmed entry
-
-The decision is the fraction of the person's BOUNDING BOX that overlaps the ROI
-— NOT the bottom-center foot point — so it works on distant / elevated CCTV
-(construction sites, utility poles) where the feet may not be visible.
-
-Camera acquisition is owned by ``app.sources``; this task only receives ready
-frames via :meth:`process`.
+Only a confident knee or ankle on/inside the ROI counts as inside. Bounding-box
+intersection is retained as a diagnostic and never confirms an intrusion.
 """
 from __future__ import annotations
 
@@ -36,6 +17,7 @@ from ..base import BaseTask
 from .geometry import (
     RoiMaskCache,
     clamp_box,
+    lower_body_contacts,
     normalize_polygon,
     polygon_to_pixel,
 )
@@ -54,7 +36,7 @@ class IntrusionTask(BaseTask):
     #: One episode = one event with a growing evidence collection.
     supports_evidence_session = True
     description = (
-        "Person YOLO + ByteTrack -> person bbox/ROI overlap ratio -> per-track "
+        "YOLO pose + ByteTrack -> knee/ankle ROI contact -> per-track "
         "debounce/dwell -> one INTRUSION event per entry."
     )
 
@@ -76,33 +58,18 @@ class IntrusionTask(BaseTask):
         self._roi_mask = RoiMaskCache()
 
         self._frame_idx = 0
-        self._person_class: Optional[int] = None
+        self._pose_session = None
+        self._keypoint_conf = float(getattr(settings, "pose_keypoint_conf", 0.5))
         self._pending_event_image: Optional[np.ndarray] = None
         self._static_roi = normalize_polygon(getattr(settings, "roi_polygon_inline", None))
 
     # ── lifecycle ─────────────────────────────────────────────────────────
     def load(self) -> None:
-        if getattr(self.registry, "person_model", None) is None:
-            raise RuntimeError(
-                "Person model is not loaded. Set PERSON_MODEL_PATH to a YOLO "
-                "detector that exposes a 'person' class (see ai-cam/README.md)."
-            )
-        names = getattr(self.registry, "person_names", {}) or {}
-        self._person_class = next(
-            (int(k) for k, v in names.items() if str(v).lower() == "person"), None
-        )
-        if self._person_class is None:
-            self.logger.warning(
-                "Person model exposes no class named 'person' (names=%s); "
-                "falling back to class 0.", names,
-            )
-            self._person_class = 0
+        self._pose_session = self.registry.new_pose_session()
         self.logger.info(
-            "IntrusionTask ready | person_class=%s person_conf=%.2f "
-            "overlap_threshold=%.2f min_inside_frames=%d dwell_ms=%d cooldown_ms=%d roi_points=%s",
-            self._person_class, self.config.person_conf, self.config.overlap_threshold,
-            self.config.min_inside_frames, self.config.intrusion_dwell_ms,
-            self.config.event_cooldown_ms, len(self._current_roi() or []),
+            "IntrusionTask ready | knee/ankle contact | keypoint_conf=%.2f "
+            "min_inside_frames=%d dwell_ms=%d",
+            self._keypoint_conf, self.config.min_inside_frames, self.config.intrusion_dwell_ms,
         )
 
     # ── inference ─────────────────────────────────────────────────────────
@@ -114,8 +81,8 @@ class IntrusionTask(BaseTask):
         }
         if frame is None or frame.size == 0:
             return {**empty, "reason": "empty frame"}
-        if getattr(self.registry, "person_model", None) is None:
-            return {**empty, "reason": "person model unavailable"}
+        if self._pose_session is None:
+            return {**empty, "reason": "pose model unavailable"}
 
         self._frame_idx += 1
         h, w = frame.shape[:2]
@@ -124,34 +91,38 @@ class IntrusionTask(BaseTask):
         # Update the cached ROI mask (rebuilt only when ROI / frame size changes).
         self._roi_mask.set_polygon(roi_norm)
 
+        roi_px = polygon_to_pixel(roi_norm, w, h) if roi_norm else None
         try:
-            results = self.registry.person_model.track(
+            results = self._pose_session.track(
                 frame,
-                persist=True,
-                tracker="bytetrack.yaml",
                 conf=self.config.person_conf,
-                classes=[self._person_class],
+                classes=[0],
                 **self.registry.yolo_predict_kwargs(),
-            )[0]
+            )
         except Exception as exc:
-            self.logger.exception("Person tracking failed: %s", exc)
+            self.logger.exception("Pose tracking failed: %s", exc)
             return {**empty, "reason": f"tracking error: {exc}"}
 
         detections: List[dict] = []
         observations: Dict[int, bool] = {}
 
         if results.boxes is not None and results.boxes.id is not None:
-            boxes = results.boxes.xyxy.int().cpu().tolist()
-            track_ids = results.boxes.id.int().cpu().tolist()
-            confs = results.boxes.conf.cpu().tolist()
+            boxes = results.boxes.xyxy.tolist()
+            track_ids = results.boxes.id.tolist()
+            confs = results.boxes.conf.tolist()
 
-            for box, track_id, conf in zip(boxes, track_ids, confs):
+            poses = results.keypoints.data.tolist() if results.keypoints is not None else []
+            for index, (box, track_id, conf) in enumerate(zip(boxes, track_ids, confs)):
                 clean = clamp_box(box, w, h)
                 if clean is None:
                     continue
-                # INTRUSION decision = fraction of the person bbox inside the ROI.
+                # Bbox overlap remains diagnostic only.
                 overlap = self._roi_mask.overlap_ratio(clean, w, h)
-                inside = overlap >= self.config.overlap_threshold
+                contacts = lower_body_contacts(
+                    poses[index] if index < len(poses) else None,
+                    roi_px, w, h, self._keypoint_conf,
+                )
+                inside = any(point["insideRoi"] for point in contacts)
                 observations[int(track_id)] = inside
                 detections.append(
                     {
@@ -160,6 +131,8 @@ class IntrusionTask(BaseTask):
                         "confidence": round(float(conf), 3),
                         "roiOverlap": round(float(overlap), 3),
                         "insideRoi": bool(inside),
+                        "contactPoints": contacts,
+                        "contactMode": "knee_or_ankle",
                     }
                 )
 
@@ -208,10 +181,13 @@ class IntrusionTask(BaseTask):
                 color, tag = _COLOR_NEUTRAL, ""
 
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-            # Show WHY the person triggered: ID, confidence and ROI overlap %.
+            for point in det.get("contactPoints", []):
+                cv2.circle(out, (round(point["x"]), round(point["y"])), 5,
+                           _COLOR_INTRUSION if point["insideRoi"] else _COLOR_NEUTRAL, -1)
+            # Mark the actual joints used by the contact rule.
             label = (
                 f"ID {det['trackId']}  {det['confidence']:.0%}"
-                f" | ROI {det.get('roiOverlap', 0.0):.0%}"
+                f" | knee/ankle {'IN' if det['insideRoi'] else 'OUT'}"
             )
             if tag:
                 label = f"{tag}  {label}"
@@ -246,6 +222,8 @@ class IntrusionTask(BaseTask):
             "track_id": det.get("trackId"),
             "roi_overlap": det.get("roiOverlap"),
             "roi_points": len(result.get("roi", [])),
+            "contact_mode": "knee_or_ankle",
+            "contact_points": det.get("contactPoints", []),
         }
 
     def event_images(
@@ -267,6 +245,8 @@ class IntrusionTask(BaseTask):
                 "event_type": self.event_type,
                 "track_id": fields.get("track_id"),
                 "roi_overlap": fields.get("roi_overlap"),
+                "contact_mode": fields.get("contact_mode"),
+                "contact_points": fields.get("contact_points"),
                 "confidence": fields.get("confidence"),
                 "image_key": image_key,
                 "thumbnail_key": thumbnail_key,
@@ -292,7 +272,8 @@ class IntrusionTask(BaseTask):
         return {
             "roi": self._current_roi(),
             "roi_source": self.roi_provider.describe() if self.roi_provider else None,
-            "overlap_threshold": self.config.overlap_threshold,
+            "contact_mode": "knee_or_ankle",
+            "keypoint_conf": self._keypoint_conf,
             "active_tracks": len(self.tracker.active_track_ids()),
         }
 
