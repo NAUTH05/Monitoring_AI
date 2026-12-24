@@ -1,0 +1,13 @@
+// PRISM properties for exact steady-state false alarm rate (FA/hour)
+// Run with:
+//   prism intrusion_fsm.pm intrusion_fsm.props -const a=0.02,b=0.30,N_MIN=3,G=4
+//   prism intrusion_fsm.pm intrusion_fsm.props -const a=0.02,b=0.30,N_MIN=3,G=0
+
+// Long-run (steady-state) false alarms per frame
+R{"alerts_per_frame"}=? [ S ]
+
+// Long-run (steady-state) false alarms per hour (FA/hour)
+R{"alerts_per_hour"}=? [ S ]
+
+// Sanity check: stationary marginal positive rate pi_1 = a / (1 - b + a)
+S=? [ s_prev=1 ]
