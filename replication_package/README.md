@@ -1,7 +1,7 @@
 # Replication Package — Formal Modeling and Simulation Analysis of Region-Based Intrusion Rules in Camera Monitoring Systems
 
 Gói mã nguồn tái lập cho bài báo:  
-**"Mô hình hóa hình thức và phân tích bằng mô phỏng quy tắc phát hiện xâm nhập theo vùng trong hệ thống giám sát camera"**  
+**"Mô hình hóa và mô phỏng quy tắc cảnh báo xâm nhập theo vùng trong giám sát camera"**  
 *(Formal Modeling and Simulation Analysis of Region-Based Intrusion Rules in Camera Monitoring Systems)*  
 Tác giả: Nguyễn Đoàn Gia Thuận — Khoa Công nghệ thông tin, Trường Đại học Lạc Hồng, Việt Nam
 
@@ -19,7 +19,7 @@ replication_package/
 │   ├── intrusion_fsm.pm             # Đặc tả hình thức DTMC cho PRISM 4.8+ (C2, C3, C3(g), C2(N))
 │   └── intrusion_fsm.props          # Thuộc tính phần thưởng dừng R{"alerts_per_hour"}=? [ S ]
 ├── tests/
-│   └── test_fsm_equivalence.py      # Kiểm thử vi sai (100.000 khung): FSM nguyên, DTMC, ngữ nghĩa PRISM, Mệnh đề 4
+│   └── test_fsm_equivalence.py      # Kiểm thử vi sai (100.000 khung): FSM nguyên, DTMC, ngữ nghĩa PRISM, C2(N=6) ≡ C3 (mục 2.2)
 └── results/
     ├── results_4b_revised.json      # Toàn bộ số liệu định lượng E1–E7 (20 seed × 100 giờ = 2.000 giờ)
     ├── fig3_fa_dtmc.png             # Hình 3 (300 DPI)
@@ -82,14 +82,17 @@ prism prism/intrusion_fsm.pm prism/intrusion_fsm.props -const a=0.02,b=0.30:0.10
 
 | Thành phần trong bài báo | Khóa dữ liệu trong `results/results_4b_revised.json` | Tệp biểu đồ |
 |---|---|---|
-| Bảng 2 & Mục 6.2 (FA/giờ DTMC vs. MC 20 hạt giống, Độc lập $\pi_1$) | `E1`, `C2_N6_eq_C3_check` | `results/fig3_fa_dtmc.png` |
-| Bảng 3 & Mục 6.3 (Recall theo $D \times q$) | `E2_q`, `E2_independent` | – |
-| Bảng 4 & Mục 6.3 (Đường biên Pareto $C3(g)$ vs. $C2(N)$) | `E2b_pareto` | `results/fig4_pareto_fa_recall.png` |
-| Mục 6.4 (Độ trễ p50, p95, min) | `E3` | – |
-| Bảng 5 & Mục 6.5 (Đổi định danh) | `E4` | – |
-| Mục 6.6 (Độ nhạy phối cảnh $H \times \theta$, $H \times \tau$, che chân) | `E5` | `results/fig5_geom_sensitivity.png` |
-| Bảng 6 & Mục 6.7 (VFR & dung sai nửa khung) | `E6_vfr` | – |
-| Mục 7.2 (Phân tích độ mạnh kiểm định 80% cho video nền) | `E7_power` | – |
+| Bảng 2, Hình 3 & Mục 3.1 (FA/giờ DTMC vs. MC 20 hạt giống, Độc lập $\pi_1$) | `E1` | `results/fig3_fa_dtmc.png` |
+| Mục 2.2 (C2 với N = 6 so với C3, bốn mức b: 0,30; 0,50; 0,70; 0,90) | `C2_N6_eq_C3_check` | – |
+| Bảng 3 & Mục 3.2 (Recall theo $D \times q$) | `E2_q`, `E2_independent` | – |
+| Bảng 4, Hình 4 & Mục 3.2 (Đường biên Pareto $C3(g)$ vs. $C2(N)$) | `E2b_pareto` | `results/fig4_pareto_fa_recall.png` |
+| Mục 3.2 (Độ trễ p50, p95, min) | `E3` | – |
+| Bảng 5 & Mục 3.3 (Đổi định danh) | `E4` | – |
+| Hình 5 & Mục 3.4 (Độ nhạy phối cảnh $H \times \theta$, $H \times \tau$, che chân) | `E5` | `results/fig5_geom_sensitivity.png` |
+| Bảng 6 & Mục 3.5 (VFR & dung sai nửa khung) | `E6_vfr` | – |
+| Mục 4 (Phân tích độ mạnh kiểm định 80% cho video nền) | `E7_power` | – |
+
+**Ghi chú về `E5`:** bề rộng dải được dò theo bước 0,1 m. Dải báo nhầm ở cấu hình gốc là 3,1 m trong `base_fp_band_m` (lưới 90 × 90 điểm trên hộp) và 3,0 m trong các ma trận quét (lưới 75 × 75 điểm), do ngưỡng cắt nằm giữa 4,9 m và 5,0 m.
 
 ---
 
